@@ -18,7 +18,7 @@ from app.schemas.iptv import (
     IptvChannelOut,
     IptvTaskCreate, IptvTaskUpdate, IptvTaskOut,
 )
-from app.services.m3u_parser import parse_m3u
+from app.services.m3u_parser import parse_m3u, M3uChannel
 from app.services.iptv_engine import iptv_engine, IPTV_TASK_ID_OFFSET
 from app.services.flow_tracker import flow_tracker
 from app.services.task_logger import log_task
@@ -115,7 +115,7 @@ async def _classify_hosts(hosts: set[str]) -> dict[str, str]:
 
 
 async def _refresh_channels(source: IptvSource, db: AsyncSession):
-    """获取 m3u 内容并更新频道列表。"""
+    """获取 m3u 内容并增量更新频道列表（保留频道 id，任务关联不断）。"""
     headers = {"User-Agent": DEFAULT_USER_AGENT}
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
@@ -127,29 +127,62 @@ async def _refresh_channels(source: IptvSource, db: AsyncSession):
         raise HTTPException(400, f"获取 m3u 失败: {e}")
 
     channels = parse_m3u(content)
+    # source_id+name 有唯一约束；m3u 里若出现重名频道，保留第一个
+    parsed: dict[str, M3uChannel] = {}
+    for ch in channels:
+        parsed.setdefault(ch.name, ch)
 
     # 按 host 去重判定链接归属地（国内/国外/内网），频道通常共享少数几个 host
-    hosts = {extract_host(ch.hls_url) for ch in channels}
+    hosts = {extract_host(ch.hls_url) for ch in parsed.values()}
     hosts.add(extract_host(source.m3u_url))
     hosts.discard("")
     region_map = await _classify_hosts(hosts)
 
-    # 删除旧频道
-    await db.execute(delete(IptvChannel).where(IptvChannel.source_id == source.id))
+    # 按 (source_id, name) 增量更新：名字还在的频道保留原 id（任务关联不断），只更新内容
+    existing = (await db.execute(
+        select(IptvChannel).where(IptvChannel.source_id == source.id)
+    )).scalars().all()
+    existing_by_name = {ch.name: ch for ch in existing}
 
-    # 插入新频道
-    for i, ch in enumerate(channels):
-        db.add(IptvChannel(
-            source_id=source.id,
-            name=ch.name,
-            group_title=ch.group_title,
-            hls_url=ch.hls_url,
-            region=region_map.get(extract_host(ch.hls_url), REGION_UNKNOWN),
-            sort_order=i,
-        ))
+    for i, (name, ch) in enumerate(parsed.items()):
+        region = region_map.get(extract_host(ch.hls_url), REGION_UNKNOWN)
+        old = existing_by_name.get(name)
+        if old:
+            old.group_title = ch.group_title
+            old.hls_url = ch.hls_url
+            old.region = region
+            old.sort_order = i
+        else:
+            db.add(IptvChannel(
+                source_id=source.id,
+                name=name,
+                group_title=ch.group_title,
+                hls_url=ch.hls_url,
+                region=region,
+                sort_order=i,
+            ))
+
+    # 消失的频道：先把指向它们的任务按任务名重新映射到同名频道，再删除频道行
+    gone = [ch for ch in existing if ch.name not in parsed]
+    if gone:
+        await db.flush()  # 让上面新增的频道先拿到 id
+        current = (await db.execute(
+            select(IptvChannel).where(IptvChannel.source_id == source.id)
+        )).scalars().all()
+        id_by_name = {ch.name: ch.id for ch in current}
+        dangling = (await db.execute(
+            select(IptvTask).where(IptvTask.channel_id.in_([ch.id for ch in gone]))
+        )).scalars().all()
+        for task in dangling:
+            new_id = id_by_name.get(task.name)
+            if new_id:
+                task.channel_id = new_id
+        await db.execute(
+            delete(IptvChannel).where(IptvChannel.id.in_([ch.id for ch in gone]))
+        )
 
     source.region = region_map.get(extract_host(source.m3u_url), REGION_UNKNOWN)
-    source.channel_count = len(channels)
+    source.channel_count = len(parsed)
     source.last_parsed_at = datetime.now()
     await db.commit()
 
