@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from app.config import settings
-from app.database import init_db
+from app.database import init_db, engine
 from app.routers import links, tasks, flow, settings as settings_router, iptv
 from app.services.flow_tracker import flow_tracker
 from app.services.download_engine import download_engine
@@ -108,6 +108,8 @@ async def lifespan(app: FastAPI):
     yield
     await flow_tracker.stop()
     scheduler.shutdown()
+    # 关闭数据库连接池：最后一个连接正常关闭会触发 WAL checkpoint，-wal/-shm 文件随之清除
+    await engine.dispose()
     logger.info("BrushFlow 已停止")
 
 
