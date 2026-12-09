@@ -4,7 +4,7 @@ from datetime import datetime
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, delete
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -162,24 +162,22 @@ async def _refresh_channels(source: IptvSource, db: AsyncSession):
                 sort_order=i,
             ))
 
-    # 消失的频道：先把指向它们的任务按任务名重新映射到同名频道，再删除频道行
+    # 消失的频道：被任务引用的保留（打"已下架"标记，名称和链接原样不动，任务关联不断），
+    # 未被引用的直接删除
     gone = [ch for ch in existing if ch.name not in parsed]
     if gone:
-        await db.flush()  # 让上面新增的频道先拿到 id
-        current = (await db.execute(
-            select(IptvChannel).where(IptvChannel.source_id == source.id)
-        )).scalars().all()
-        id_by_name = {ch.name: ch.id for ch in current}
-        dangling = (await db.execute(
-            select(IptvTask).where(IptvTask.channel_id.in_([ch.id for ch in gone]))
-        )).scalars().all()
-        for task in dangling:
-            new_id = id_by_name.get(task.name)
-            if new_id:
-                task.channel_id = new_id
-        await db.execute(
-            delete(IptvChannel).where(IptvChannel.id.in_([ch.id for ch in gone]))
-        )
+        referenced_ids = set((await db.execute(
+            select(IptvTask.channel_id).where(IptvTask.channel_id.in_([ch.id for ch in gone]))
+        )).scalars().all())
+        for ch in gone:
+            if ch.id in referenced_ids:
+                ch.removed = True
+            else:
+                await db.delete(ch)
+    # 还在播放列表里的频道清除下架标记（可能曾消失又恢复）
+    for ch in existing:
+        if ch.name in parsed and ch.removed:
+            ch.removed = False
 
     source.region = region_map.get(extract_host(source.m3u_url), REGION_UNKNOWN)
     source.channel_count = len(parsed)
@@ -189,7 +187,7 @@ async def _refresh_channels(source: IptvSource, db: AsyncSession):
 
 # ---- IPTV Task 管理 ----
 
-def _iptv_task_to_out(task: IptvTask, channel_name: str = "") -> IptvTaskOut:
+def _iptv_task_to_out(task: IptvTask, channel: IptvChannel | None = None) -> IptvTaskOut:
     runner = iptv_engine.get_runner(task.id)
     speed = flow_tracker.get_speed(task.id + IPTV_TASK_ID_OFFSET)
     total = runner.total_downloaded if runner else task.total_downloaded
@@ -198,7 +196,9 @@ def _iptv_task_to_out(task: IptvTask, channel_name: str = "") -> IptvTaskOut:
         id=task.id,
         source_id=task.source_id,
         channel_id=task.channel_id,
-        channel_name=channel_name,
+        channel_name=channel.name if channel else "",
+        channel_url=channel.hls_url if channel else "",
+        channel_region=channel.region if channel else "unknown",
         name=task.name,
         status=runner.status if runner else task.status,
         speed_limit=task.speed_limit,
@@ -233,6 +233,8 @@ async def create_iptv_task(data: IptvTaskCreate, db: AsyncSession = Depends(get_
         auto_switch_enabled=data.auto_switch_enabled,
         auto_switch_interval=data.auto_switch_interval,
         switch_mode=data.switch_mode,
+        auto_start_cron=data.auto_start_cron,
+        auto_stop_cron=data.auto_stop_cron,
     )
     db.add(task)
     await db.commit()
@@ -240,7 +242,7 @@ async def create_iptv_task(data: IptvTaskCreate, db: AsyncSession = Depends(get_
     # 注册定时任务
     if task.auto_start_cron or task.auto_stop_cron:
         schedule_task_jobs("iptv", task.id, task.auto_start_cron, task.auto_stop_cron)
-    return _iptv_task_to_out(task, channel.name)
+    return _iptv_task_to_out(task, channel)
 
 
 @router.get("/tasks", response_model=list[IptvTaskOut])
@@ -250,7 +252,7 @@ async def list_iptv_tasks(db: AsyncSession = Depends(get_db)):
     out = []
     for task in tasks:
         ch = await db.get(IptvChannel, task.channel_id)
-        out.append(_iptv_task_to_out(task, ch.name if ch else ""))
+        out.append(_iptv_task_to_out(task, ch))
     return out
 
 
@@ -263,7 +265,7 @@ async def update_iptv_task(task_id: int, data: IptvTaskUpdate, db: AsyncSession 
     schedule_task_jobs("iptv", task.id, task.auto_start_cron, task.auto_stop_cron)
 
     ch = await db.get(IptvChannel, task.channel_id)
-    return _iptv_task_to_out(task, ch.name if ch else "")
+    return _iptv_task_to_out(task, ch)
 
 
 @router.delete("/tasks/{task_id}")
@@ -276,8 +278,19 @@ async def delete_iptv_task(task_id: int, db: AsyncSession = Depends(get_db)):
     # 移除定时任务
     remove_task_jobs("iptv", task_id)
 
+    channel_id = task.channel_id
     await db.delete(task)
     await db.commit()
+
+    # 若其频道是"已下架被保留"的频道且已无其他任务引用，一并清理
+    ch = await db.get(IptvChannel, channel_id)
+    if ch and ch.removed:
+        other = (await db.execute(
+            select(IptvTask).where(IptvTask.channel_id == channel_id)
+        )).scalars().first()
+        if not other:
+            await db.delete(ch)
+            await db.commit()
     return {"ok": True}
 
 

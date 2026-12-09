@@ -1,4 +1,4 @@
-from sqlalchemy import String, Integer, ForeignKey, UniqueConstraint
+from sqlalchemy import String, Integer, Boolean, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -14,4 +14,5 @@ class IptvChannel(Base):
     group_title: Mapped[str] = mapped_column(String(100), default="")
     hls_url: Mapped[str] = mapped_column(String(2000), nullable=False)
     region: Mapped[str] = mapped_column(String(20), default="unknown")  # cn/abroad/lan/unknown
+    removed: Mapped[bool] = mapped_column(Boolean, default=False)  # 已从 m3u 消失但因被任务引用而保留
     sort_order: Mapped[int] = mapped_column(Integer, default=0)

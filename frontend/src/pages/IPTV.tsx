@@ -38,6 +38,7 @@ interface IptvChannel {
   group_title: string;
   hls_url: string;
   region: string;
+  removed: boolean;
 }
 
 interface IptvTask {
@@ -45,6 +46,8 @@ interface IptvTask {
   source_id: number;
   channel_id: number;
   channel_name: string;
+  channel_url: string;
+  channel_region: string;
   name: string;
   status: string;
   speed_limit: number;
@@ -327,7 +330,20 @@ export default function IPTV() {
 
   const columns = [
     { title: 'ID', dataIndex: 'id', width: 60 },
-    { title: '名称', dataIndex: 'name' },
+    {
+      title: '名称', dataIndex: 'name',
+      render: (v: string, record: IptvTask) => (
+        <Space size={6} wrap>
+          {/* 任务名即链接（href 为其频道的 hls 地址），右键可直接复制链接 */}
+          {record.channel_url ? (
+            <Typography.Link href={record.channel_url} target="_blank">{v}</Typography.Link>
+          ) : (
+            <span>{v}</span>
+          )}
+          {record.channel_url && <RegionTag region={record.channel_region} />}
+        </Space>
+      ),
+    },
     {
       title: '频道', dataIndex: 'channel_name', width: 120,
       render: (v: string) => v || '-',
@@ -491,6 +507,7 @@ export default function IPTV() {
                               {ch.name}
                             </Typography.Link>
                             <RegionTag region={ch.region} />
+                            {ch.removed && <Tag color="default">已下架</Tag>}
                           </Space>
                         }
                       />

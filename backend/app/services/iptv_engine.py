@@ -204,8 +204,11 @@ class IptvTaskRunner(BaseTaskRunner):
         """切换到同一源的另一个频道。"""
         try:
             async with async_session() as db:
-                # 获取同一源的所有频道
-                stmt = select(IptvChannel).where(IptvChannel.source_id == self.source_id)
+                # 获取同一源的所有频道（已下架频道不再参与换台）
+                stmt = select(IptvChannel).where(
+                    IptvChannel.source_id == self.source_id,
+                    IptvChannel.removed.is_(False),
+                )
                 result = await db.execute(stmt)
                 channels = list(result.scalars().all())
 

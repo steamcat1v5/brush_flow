@@ -53,6 +53,7 @@ async def _migrate_add_columns():
         ("iptv_tasks", "auto_stop_cron", "TEXT"),
         ("iptv_sources", "region", "VARCHAR(20) DEFAULT 'unknown'"),
         ("iptv_channels", "region", "VARCHAR(20) DEFAULT 'unknown'"),
+        ("iptv_channels", "removed", "INTEGER DEFAULT 0"),
     ]
 
     async with engine.begin() as conn:

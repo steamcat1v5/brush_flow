@@ -34,6 +34,7 @@ class IptvChannelOut(BaseModel):
     group_title: str
     hls_url: str
     region: str = "unknown"
+    removed: bool = False
     sort_order: int
 
     class Config:
@@ -72,6 +73,8 @@ class IptvTaskOut(BaseModel):
     source_id: int
     channel_id: int
     channel_name: str = ""
+    channel_url: str = ""
+    channel_region: str = "unknown"
     name: str
     status: TaskStatus
     speed_limit: int
