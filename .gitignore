@@ -17,7 +17,9 @@ frontend/dist/
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/*.bak*
 data/*.log
+61/
 *.log
 
 # IDE
