@@ -3,7 +3,7 @@
 本指南旨在帮助您快速上手并合理规划下行流量，以平衡您的 ISP 上下行比例。
 
 ## 1. 快速开始
-1. 运行项目（推荐使用 `run_local.bat` 或 Docker）。
+1. 运行项目（推荐使用 `_run.cmd` 或 Docker）。
 2. 访问管理后台：
    *   **Docker 部署**：浏览器访问 `http://localhost:8765`。
    *   **本地开发**：浏览器访问 `http://localhost:3000`，后端服务默认在 `http://localhost:8765`。

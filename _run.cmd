@@ -1,36 +1,35 @@
 @echo off
-chcp 65001 >nul
 title BrushFlow Runner
 
-:: è§£å†³ Windows ä¸‹ OpenSSL é“¾æŽ¥é—®é¢˜ (no OPENSSL_Applink)
+:: ½â¾ö Windows ÏÂ OpenSSL Á´½ÓÎÊÌâ (no OPENSSL_Applink)
 set SSLKEYLOGFILE=
 
 echo ==========================================
-echo     BrushFlow ä¸€é”®å¯åŠ¨è„šæœ¬ (Windows)
+echo     BrushFlow Ò»¼üÆô¶¯½Å±¾ (Windows)
 echo ==========================================
 
-:: æ£€æŸ¥çŽ¯å¢ƒå˜é‡æ–‡ä»¶
+:: ¼ì²é»·¾³±äÁ¿ÎÄ¼þ
 if not exist ".env" (
-    echo [ä¿¡æ¯] æœªæ‰¾åˆ° .env æ–‡ä»¶ï¼Œæ­£åœ¨ä»Ž .env.example å¤åˆ¶...
+    echo [ÐÅÏ¢] Î´ÕÒµ½ .env ÎÄ¼þ£¬ÕýÔÚ´Ó .env.example ¸´ÖÆ...
     copy .env.example .env >nul
 )
 
-:: æ£€æŸ¥åŽç«¯çŽ¯å¢ƒ (pyproject.toml)
+:: ¼ì²éºó¶Ë»·¾³ (pyproject.toml)
 if not exist "backend\pyproject.toml" (
-    echo [é”™è¯¯] æœªå‘çŽ°åŽç«¯ pyproject.tomlï¼Œè¯·ç¡®ä¿åŽç«¯ç›®å½•å®Œæ•´ã€‚
+    echo [´íÎó] Î´·¢ÏÖºó¶Ë pyproject.toml£¬ÇëÈ·±£ºó¶ËÄ¿Â¼ÍêÕû¡£
     pause
     exit /b
 )
 
-:: å¯åŠ¨åŽç«¯ (æ–°çª—å£)
-echo [1/2] æ­£åœ¨é€šè¿‡ uv å¯åŠ¨åŽç«¯æœåŠ¡...
+:: Æô¶¯ºó¶Ë (ÐÂ´°¿Ú)
+echo [1/2] ÕýÔÚÍ¨¹ý uv Æô¶¯ºó¶Ë·þÎñ...
 start "BrushFlow Backend" cmd /k "cd backend && uv run python -m app.main"
 
-:: ç­‰å¾…æœåŠ¡å¯åŠ¨
+:: µÈ´ý·þÎñÆô¶¯
 timeout /t 5 /nobreak >nul
 
-:: å¯åŠ¨å‰ç«¯ (æ–°çª—å£)
-echo [2/2] æ­£åœ¨å¯åŠ¨å‰ç«¯å¼€å‘æœåŠ¡å™¨...
+:: Æô¶¯Ç°¶Ë (ÐÂ´°¿Ú)
+echo [2/2] ÕýÔÚÆô¶¯Ç°¶Ë¿ª·¢·þÎñÆ÷...
 where yarn >nul 2>nul
 if %ERRORLEVEL% equ 0 (
     start "BrushFlow Frontend" cmd /k "cd frontend && yarn dev"
@@ -40,12 +39,12 @@ if %ERRORLEVEL% equ 0 (
 
 echo.
 echo ==========================================
-echo å¯åŠ¨å°è¯•å·²å®Œæˆï¼
+echo Æô¶¯³¢ÊÔÒÑÍê³É£¡
 echo.
-echo é»˜è®¤åœ°å€ (è¯·å‚è€ƒ .env é…ç½®):
-echo   - åŽç«¯æ–‡æ¡£: http://localhost:8765/docs
-echo   - å‰ç«¯ç•Œé¢: http://localhost:3000
+echo Ä¬ÈÏµØÖ· (Çë²Î¿¼ .env ÅäÖÃ):
+echo   - ºó¶ËÎÄµµ: http://localhost:8765/docs
+echo   - Ç°¶Ë½çÃæ: http://localhost:3000
 echo ==========================================
 echo.
-echo æç¤ºï¼šå¦‚éœ€åœæ­¢æœåŠ¡ï¼Œè¯·ç›´æŽ¥å…³é—­æ–°å¼€å¯çš„å‘½ä»¤è¡Œçª—å£ã€‚
+echo ÌáÊ¾£ºÈçÐèÍ£Ö¹·þÎñ£¬ÇëÖ±½Ó¹Ø±ÕÐÂ¿ªÆôµÄÃüÁîÐÐ´°¿Ú¡£
 pause
