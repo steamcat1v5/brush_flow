@@ -16,6 +16,7 @@ class IptvSourceOut(BaseModel):
     id: int
     name: str
     m3u_url: str
+    region: str = "unknown"
     channel_count: int
     last_parsed_at: Optional[datetime] = None
     created_at: datetime
@@ -32,6 +33,7 @@ class IptvChannelOut(BaseModel):
     name: str
     group_title: str
     hls_url: str
+    region: str = "unknown"
     sort_order: int
 
     class Config:

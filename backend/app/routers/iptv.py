@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 
 import aiohttp
@@ -23,6 +24,7 @@ from app.services.flow_tracker import flow_tracker
 from app.services.task_logger import log_task
 from app.services.scheduler import schedule_task_jobs, remove_task_jobs
 from app.utils.traffic import check_daily_traffic_target
+from app.utils.region import classify_host, extract_host, REGION_UNKNOWN
 from app.routers.crud_helpers import get_or_404, partial_update
 
 router = APIRouter(prefix="/api/iptv", tags=["iptv"])
@@ -99,6 +101,19 @@ async def list_channels(
     return result.scalars().all()
 
 
+async def _classify_hosts(hosts: set[str]) -> dict[str, str]:
+    """并发判定一组主机名的归属地（域名需 DNS 解析，放线程里跑，单个超时按未知处理）。"""
+
+    async def one(host: str) -> str:
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(classify_host, host), timeout=10)
+        except Exception:
+            return REGION_UNKNOWN
+
+    values = await asyncio.gather(*(one(h) for h in hosts))
+    return dict(zip(hosts, values))
+
+
 async def _refresh_channels(source: IptvSource, db: AsyncSession):
     """获取 m3u 内容并更新频道列表。"""
     headers = {"User-Agent": DEFAULT_USER_AGENT}
@@ -113,6 +128,12 @@ async def _refresh_channels(source: IptvSource, db: AsyncSession):
 
     channels = parse_m3u(content)
 
+    # 按 host 去重判定链接归属地（国内/国外/内网），频道通常共享少数几个 host
+    hosts = {extract_host(ch.hls_url) for ch in channels}
+    hosts.add(extract_host(source.m3u_url))
+    hosts.discard("")
+    region_map = await _classify_hosts(hosts)
+
     # 删除旧频道
     await db.execute(delete(IptvChannel).where(IptvChannel.source_id == source.id))
 
@@ -123,9 +144,11 @@ async def _refresh_channels(source: IptvSource, db: AsyncSession):
             name=ch.name,
             group_title=ch.group_title,
             hls_url=ch.hls_url,
+            region=region_map.get(extract_host(ch.hls_url), REGION_UNKNOWN),
             sort_order=i,
         ))
 
+    source.region = region_map.get(extract_host(source.m3u_url), REGION_UNKNOWN)
     source.channel_count = len(channels)
     source.last_parsed_at = datetime.now()
     await db.commit()

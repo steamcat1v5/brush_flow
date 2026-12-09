@@ -13,4 +13,5 @@ class IptvChannel(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     group_title: Mapped[str] = mapped_column(String(100), default="")
     hls_url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    region: Mapped[str] = mapped_column(String(20), default="unknown")  # cn/abroad/lan/unknown
     sort_order: Mapped[int] = mapped_column(Integer, default=0)

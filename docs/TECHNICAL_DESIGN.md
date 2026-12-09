@@ -159,6 +159,7 @@ WebSocket 可用于实时展示 `total_bytes` 和 `total_bytes_per_sec`；如果
 | `id` | Integer PK | 自增主键 |
 | `name` | String(200) | 源名称 |
 | `m3u_url` | String(2000) | m3u 播放列表地址，唯一 |
+| `region` | String(20) | 源地址归属地：cn/abroad/lan/unknown（解析时按 host 判定） |
 | `channel_count` | Integer | 频道数量（解析后更新） |
 | `last_parsed_at` | DateTime | 上次解析时间，可空 |
 | `created_at` | DateTime | 创建时间 |
@@ -172,6 +173,7 @@ WebSocket 可用于实时展示 `total_bytes` 和 `total_bytes_per_sec`；如果
 | `name` | String(200) | 频道名称 |
 | `group_title` | String(100) | 分组（如"央视"、"卫视"），默认空 |
 | `hls_url` | String(2000) | HLS 流地址 |
+| `region` | String(20) | 频道地址归属地：cn/abroad/lan/unknown（解析时按 host 判定） |
 | `sort_order` | Integer | 排序序号 |
 
 唯一约束：`(source_id, name)`

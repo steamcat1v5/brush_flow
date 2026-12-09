@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import {
   Button, Card, Modal, Form, Input, InputNumber, Select, Space, Table, Tag,
-  message, Popconfirm, Switch, List, Drawer, Collapse, Empty,
+  message, Popconfirm, Switch, List, Drawer, Collapse, Empty, Typography, ConfigProvider,
 } from 'antd';
 import {
   PlusOutlined, PlayCircleOutlined, StopOutlined,
@@ -26,6 +26,7 @@ interface IptvSource {
   id: number;
   name: string;
   m3u_url: string;
+  region: string;
   channel_count: number;
   last_parsed_at: string | null;
 }
@@ -36,6 +37,7 @@ interface IptvChannel {
   name: string;
   group_title: string;
   hls_url: string;
+  region: string;
 }
 
 interface IptvTask {
@@ -55,6 +57,32 @@ interface IptvTask {
   auto_start_cron: string | null;
   auto_stop_cron: string | null;
   created_at: string;
+}
+
+// 链接统一样式：平时显示为正文色，悬停时变主题蓝并带点划线
+const linkTheme = {
+  components: {
+    Typography: {
+      colorLink: 'rgba(0,0,0,0.88)',
+      colorLinkHover: '#1677ff',
+      colorLinkActive: '#0958d9',
+      linkDecoration: 'none',
+      linkHoverDecoration: 'underline dotted',
+    },
+  },
+};
+
+// ---- 链接归属地标签 ----
+const REGION_META: Record<string, { label: string; color: string }> = {
+  cn: { label: '国内', color: 'green' },
+  abroad: { label: '国外', color: 'orange' },
+  lan: { label: '内网', color: 'geekblue' },
+  unknown: { label: '未知', color: 'default' },
+};
+
+function RegionTag({ region }: { region: string }) {
+  const meta = REGION_META[region] || REGION_META.unknown;
+  return <Tag color={meta.color}>{meta.label}</Tag>;
 }
 
 // ---- 视频预览组件 ----
@@ -352,6 +380,7 @@ export default function IPTV() {
   const groupedChannels = getGroupedChannels();
 
   return (
+    <ConfigProvider theme={linkTheme}>
     <div>
       {/* m3u 源管理 */}
       <Card
@@ -385,7 +414,15 @@ export default function IPTV() {
                 ]}
               >
                 <List.Item.Meta
-                  title={source.name}
+                  title={
+                    <Space size={6} wrap>
+                      {/* 源名即链接（href 为原始 m3u 地址），右键可直接复制链接 */}
+                      <Typography.Link href={source.m3u_url} target="_blank">
+                        {source.name}
+                      </Typography.Link>
+                      <RegionTag region={source.region} />
+                    </Space>
+                  }
                   description={
                     <Space size="small">
                       <Tag>{source.channel_count} 个频道</Tag>
@@ -423,7 +460,7 @@ export default function IPTV() {
         title={drawerSource ? `${drawerSource.name} - 频道列表` : '频道列表'}
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        width={420}
+        width={560}
       >
         {drawerChannels.length === 0 ? (
           <Empty description="暂无频道" />
@@ -446,7 +483,17 @@ export default function IPTV() {
                           onClick={() => handleQuickCreateTask(drawerSource!, ch)}>创建任务</Button>,
                       ]}
                     >
-                      <List.Item.Meta title={ch.name} />
+                      <List.Item.Meta
+                        title={
+                          <Space size={6} wrap>
+                            {/* 频道名即链接（href 为原始 hls 地址），右键可直接复制链接 */}
+                            <Typography.Link href={ch.hls_url} target="_blank">
+                              {ch.name}
+                            </Typography.Link>
+                            <RegionTag region={ch.region} />
+                          </Space>
+                        }
+                      />
                     </List.Item>
                   )}
                 />
@@ -576,5 +623,6 @@ export default function IPTV() {
         taskName={logDrawer.taskName}
       />
     </div>
+    </ConfigProvider>
   );
 }
