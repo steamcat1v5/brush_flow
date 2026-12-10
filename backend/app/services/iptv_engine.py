@@ -8,7 +8,7 @@ import aiohttp
 from app.config import settings
 from app.constants import DEFAULT_USER_AGENT
 from app.services.flow_tracker import flow_tracker
-from app.services.hls_downloader import hls_downloader
+from app.services.hls_downloader import hls_downloader, MasterPlaylistError
 from app.services.task_logger import log_task
 from app.services.base_runner import BaseTaskRunner, BaseEngine
 from app.utils.limiter import TokenBucket
@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 
 # IPTV 任务在 flow_tracker 中使用 task_id + OFFSET，避免与下载任务 ID 冲突
 IPTV_TASK_ID_OFFSET = 100000
+
+
+class SessionRebuildNeeded(Exception):
+    """CDN 异常状态疑似绑定在会话 Cookie 上（连续重新解析仍被回退），
+    需要丢弃当前会话、用新 Cookie 重建后继续拉流。"""
 
 
 class IptvTaskRunner(BaseTaskRunner):
@@ -78,127 +83,190 @@ class IptvTaskRunner(BaseTaskRunner):
         # 获取全局限速器
         from app.services.iptv_engine import iptv_engine
 
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            self._session = session
-            seen_segments: set[str] = set()
-            self._switch_deadline = (time.monotonic() + self.auto_switch_interval
-                               if self.auto_switch_enabled else float("inf"))
-            retry_count = 0
+        # 会话手动管理：正常情况下整个任务只用一个会话；当 CDN 把 master 回退
+        # 当变体返回、且连续重新解析流地址无效时（异常状态疑似绑定会话 Cookie），
+        # 重建会话（新 Cookie）再继续拉流，避免长时间空转
+        session: aiohttp.ClientSession | None = None
+        seen_segments: set[str] = set()
+        self._switch_deadline = (time.monotonic() + self.auto_switch_interval
+                           if self.auto_switch_enabled else float("inf"))
+        retry_count = 0
+        fallback_streak = 0  # 连续 master 回退次数（跨重新解析累计）
 
-            try:
-                while not self._stop_event.is_set():
-                    await self._pause_event.wait()
-                    if self._stop_event.is_set():
-                        break
+        try:
+            while not self._stop_event.is_set():
+                await self._pause_event.wait()
+                if self._stop_event.is_set():
+                    break
 
-                    try:
-                        # 解析流地址
-                        logger.debug(f"IPTV 任务 {self.task_id} 解析流地址: {self.hls_url[:80]}...")
-                        variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
-                        logger.debug(f"IPTV 任务 {self.task_id} 变体地址: {variant_url[:80]}...")
-                        await log_task(self.task_id, "iptv", "info", f"流地址解析成功，开始获取分片")
-                        last_resolve_time = time.monotonic()
+                if session is None:
+                    session = aiohttp.ClientSession(timeout=timeout, headers=headers)
+                    self._session = session
 
-                        while not self._stop_event.is_set():
-                            await self._pause_event.wait()
-                            if self._stop_event.is_set():
-                                break
+                try:
+                    # 解析流地址
+                    logger.debug(f"IPTV 任务 {self.task_id} 解析流地址: {self.hls_url[:80]}...")
+                    variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
+                    logger.debug(f"IPTV 任务 {self.task_id} 变体地址: {variant_url[:80]}...")
+                    await log_task(self.task_id, "iptv", "info", f"流地址解析成功，开始获取分片")
+                    last_resolve_time = time.monotonic()
+                    last_progress = time.monotonic()  # 最近一次拉到新分片的时间
+                    last_fallback_log = 0.0  # 上次记录 master 回退日志的时间（限频）
 
-                            # 每 5 分钟重新解析流地址（刷新认证 token）
-                            if time.monotonic() - last_resolve_time >= 300:
-                                logger.debug(f"IPTV 任务 {self.task_id} 定期刷新流地址")
-                                try:
-                                    variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
-                                    last_resolve_time = time.monotonic()
-                                    seen_segments.clear()
-                                    await log_task(self.task_id, "iptv", "info", "流地址已刷新")
-                                except Exception as e:
-                                    logger.warning(f"IPTV 任务 {self.task_id} 刷新流地址失败: {e}")
+                    while not self._stop_event.is_set():
+                        await self._pause_event.wait()
+                        if self._stop_event.is_set():
+                            break
 
-                            # 获取分片列表（返回 (url, duration) 元组）
+                        # 每 5 分钟重新解析流地址（刷新认证 token）
+                        if time.monotonic() - last_resolve_time >= 300:
+                            logger.debug(f"IPTV 任务 {self.task_id} 定期刷新流地址")
+                            try:
+                                variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
+                                last_resolve_time = time.monotonic()
+                                seen_segments.clear()
+                                await log_task(self.task_id, "iptv", "info", "流地址已刷新")
+                            except Exception as e:
+                                logger.warning(f"IPTV 任务 {self.task_id} 刷新流地址失败: {e}")
+
+                        # 获取分片列表（返回 (url, duration) 元组）
+                        try:
                             segments = await hls_downloader.fetch_segment_list(session, variant_url)
-                            new_segments = [(url, dur) for url, dur in segments if url not in seen_segments]
-                            logger.debug(f"IPTV 任务 {self.task_id} 分片列表: {len(segments)} 个, 新增: {len(new_segments)} 个")
+                        except MasterPlaylistError:
+                            # CDN 把 master 回退当变体返回（token 失效/会话重置），
+                            # 立即重新解析流地址，绝不把变体 URL 当分片下载；
+                            # 连续多次重新解析仍被回退，说明异常状态绑定在会话上，
+                            # 抛出 SessionRebuildNeeded 重建整个会话（新 Cookie）再继续
+                            now = time.monotonic()
+                            if now - last_fallback_log >= 60:
+                                last_fallback_log = now
+                                logger.info(f"IPTV 任务 {self.task_id} 播放列表被回退为 master，重新解析流地址")
+                                await log_task(self.task_id, "iptv", "info",
+                                               "播放列表被回退为 master（token 失效），重新解析流地址")
+                            if now - last_resolve_time < 10:
+                                await asyncio.sleep(5)  # 避免过频请求
+                            variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
+                            last_resolve_time = time.monotonic()
+                            seen_segments.clear()
+                            fallback_streak += 1
+                            if fallback_streak >= 3:
+                                raise SessionRebuildNeeded(
+                                    f"连续 {fallback_streak} 次重新解析仍被回退")
+                            continue
+                        if segments:
+                            fallback_streak = 0  # 拿到真实分片列表，会话健康
+                        new_segments = [(url, dur) for url, dur in segments if url not in seen_segments]
+                        logger.debug(f"IPTV 任务 {self.task_id} 分片列表: {len(segments)} 个, 新增: {len(new_segments)} 个")
 
-                            if not new_segments:
-                                # 直播流：等待新分片
-                                logger.debug(f"IPTV 任务 {self.task_id} 无新分片，等待 3s")
-                                await asyncio.sleep(3)
-                                # 检查是否需要换台
-                                if (self.auto_switch_enabled and
-                                        time.monotonic() >= self._switch_deadline):
-                                    await self._switch_channel(session)
-                                    break
-                                continue
+                        if new_segments:
+                            last_progress = time.monotonic()
 
-                            # 以实时速率逐个下载分片
-                            for seg_url, seg_duration in new_segments:
-                                if self._stop_event.is_set():
-                                    break
-                                await self._pause_event.wait()
-
-                                bytes_down = await hls_downloader.download_segment(
-                                    session=session,
-                                    segment_url=seg_url,
-                                    flow_callback=lambda n: flow_tracker.record(self.task_id + IPTV_TASK_ID_OFFSET, n),
-                                    limiter=self._limiter,
-                                    global_limiter=iptv_engine._global_limiter,
-                                    stop_event=self._stop_event,
-                                )
-                                self.total_downloaded += bytes_down
-                                if bytes_down > 0:
-                                    logger.debug(f"IPTV 任务 {self.task_id} 下载分片: {bytes_down} bytes, 累计: {self.total_downloaded}")
-                                else:
-                                    logger.warning(f"IPTV 任务 {self.task_id} 分片下载 0 字节: {seg_url[:80]}")
-                                    await log_task(self.task_id, "iptv", "warn", f"分片下载 0 字节: {seg_url[:80]}")
-                                seen_segments.add(seg_url)
-
-                                # 限制 seen_segments 大小
-                                if len(seen_segments) > 500:
-                                    # 移除最早的一半
-                                    to_remove = list(seen_segments)[:250]
-                                    for s in to_remove:
-                                        seen_segments.discard(s)
-
-                                # 检查目标量
-                                if self.target_bytes > 0 and self.total_downloaded >= self.target_bytes:
-                                    asyncio.create_task(iptv_engine.complete_task(self.task_id))
-                                    return
-
-                            # 模拟实时播放：等待最后一个分片的时长再拉取新分片
-                            last_duration = new_segments[-1][1] if new_segments else 5.0
-                            logger.debug(f"IPTV 任务 {self.task_id} 等待 {last_duration:.1f}s 模拟播放")
-                            await asyncio.sleep(last_duration)
-
+                        if not new_segments:
+                            # 停滞检测：直播流正常每个周期都有新分片，
+                            # 长时间无新分片说明流地址/会话已失效，强制刷新
+                            if time.monotonic() - last_progress >= 120:
+                                logger.info(f"IPTV 任务 {self.task_id} 超过 120s 无新分片，强制重新解析流地址")
+                                await log_task(self.task_id, "iptv", "warn", "长时间无新分片，强制重新解析流地址")
+                                variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
+                                last_resolve_time = time.monotonic()
+                                seen_segments.clear()
+                                last_progress = time.monotonic()
+                            # 直播流：等待新分片
+                            logger.debug(f"IPTV 任务 {self.task_id} 无新分片，等待 3s")
+                            await asyncio.sleep(3)
                             # 检查是否需要换台
                             if (self.auto_switch_enabled and
                                     time.monotonic() >= self._switch_deadline):
                                 await self._switch_channel(session)
-                                break  # 跳出内层循环，重新解析流地址
+                                break
+                            continue
 
-                            # 等待一小段时间再获取新分片
-                            await asyncio.sleep(2)
-                            retry_count = 0
+                        # 以实时速率逐个下载分片
+                        for seg_url, seg_duration in new_segments:
+                            if self._stop_event.is_set():
+                                break
+                            await self._pause_event.wait()
 
-                    except asyncio.CancelledError:
-                        break
-                    except Exception as e:
-                        retry_count += 1
-                        wait = min(2 ** retry_count, 30)
-                        logger.warning(f"IPTV 任务 {self.task_id} 出错: {e}，{wait}s 后重试")
-                        await log_task(self.task_id, "iptv", "warn", f"出错: {e}，{wait}s 后重试")
-                        await asyncio.sleep(wait)
-                        # 连续失败 5 次且启用了自动换台，尝试换台
-                        if retry_count >= 5 and self.auto_switch_enabled:
-                            logger.info(f"IPTV 任务 {self.task_id} 连续失败 {retry_count} 次，尝试换台")
-                            await log_task(self.task_id, "iptv", "warn", f"连续失败 {retry_count} 次，自动换台")
+                            bytes_down = await hls_downloader.download_segment(
+                                session=session,
+                                segment_url=seg_url,
+                                flow_callback=lambda n: flow_tracker.record(self.task_id + IPTV_TASK_ID_OFFSET, n),
+                                limiter=self._limiter,
+                                global_limiter=iptv_engine._global_limiter,
+                                stop_event=self._stop_event,
+                            )
+                            self.total_downloaded += bytes_down
+                            if bytes_down > 0:
+                                logger.debug(f"IPTV 任务 {self.task_id} 下载分片: {bytes_down} bytes, 累计: {self.total_downloaded}")
+                            else:
+                                logger.warning(f"IPTV 任务 {self.task_id} 分片下载 0 字节: {seg_url[:80]}")
+                                await log_task(self.task_id, "iptv", "warn", f"分片下载 0 字节: {seg_url[:80]}")
+                            seen_segments.add(seg_url)
+
+                            # 限制 seen_segments 大小
+                            if len(seen_segments) > 500:
+                                # 移除最早的一半
+                                to_remove = list(seen_segments)[:250]
+                                for s in to_remove:
+                                    seen_segments.discard(s)
+
+                            # 检查目标量
+                            if self.target_bytes > 0 and self.total_downloaded >= self.target_bytes:
+                                asyncio.create_task(iptv_engine.complete_task(self.task_id))
+                                return
+
+                        # 模拟实时播放：等待最后一个分片的时长再拉取新分片
+                        last_duration = new_segments[-1][1] if new_segments else 5.0
+                        logger.debug(f"IPTV 任务 {self.task_id} 等待 {last_duration:.1f}s 模拟播放")
+                        await asyncio.sleep(last_duration)
+
+                        # 检查是否需要换台
+                        if (self.auto_switch_enabled and
+                                time.monotonic() >= self._switch_deadline):
                             await self._switch_channel(session)
-                            retry_count = 0
+                            break  # 跳出内层循环，重新解析流地址
 
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._session = None
+                        # 等待一小段时间再获取新分片
+                        await asyncio.sleep(2)
+                        retry_count = 0
+
+                except asyncio.CancelledError:
+                    break
+                except SessionRebuildNeeded as e:
+                    # 重建会话：丢弃当前会话（新 Cookie），外层循环下一轮自动重建
+                    logger.warning(f"IPTV 任务 {self.task_id} {e}，重建下载会话")
+                    await log_task(self.task_id, "iptv", "warn", "连续回退，重建下载会话后继续拉流")
+                    fallback_streak = 0
+                    retry_count = 0
+                    if session and not session.closed:
+                        try:
+                            await session.close()
+                        except Exception as ce:
+                            logger.warning(f"IPTV 任务 {self.task_id} 关闭旧会话失败: {ce}")
+                    session = None
+                    await asyncio.sleep(1)
+                except Exception as e:
+                    retry_count += 1
+                    wait = min(2 ** retry_count, 30)
+                    logger.warning(f"IPTV 任务 {self.task_id} 出错: {e}，{wait}s 后重试")
+                    await log_task(self.task_id, "iptv", "warn", f"出错: {e}，{wait}s 后重试")
+                    await asyncio.sleep(wait)
+                    # 连续失败 5 次且启用了自动换台，尝试换台
+                    if retry_count >= 5 and self.auto_switch_enabled:
+                        logger.info(f"IPTV 任务 {self.task_id} 连续失败 {retry_count} 次，尝试换台")
+                        await log_task(self.task_id, "iptv", "warn", f"连续失败 {retry_count} 次，自动换台")
+                        await self._switch_channel(session)
+                        retry_count = 0
+
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._session = None
+            if session and not session.closed:
+                try:
+                    await session.close()
+                except Exception as ce:
+                    logger.warning(f"IPTV 任务 {self.task_id} 关闭会话失败: {ce}")
 
     async def _switch_channel(self, session: aiohttp.ClientSession):
         """切换到同一源的另一个频道。"""

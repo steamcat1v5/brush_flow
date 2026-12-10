@@ -11,6 +11,14 @@ from app.utils.limiter import TokenBucket
 logger = logging.getLogger(__name__)
 
 
+class MasterPlaylistError(Exception):
+    """请求变体播放列表时，服务端回退返回了 master playlist。
+
+    部分直播 CDN 在 token 失效或会话被重置时不报 404，而是把 master
+    playlist 原样返回。若按普通分片解析，master 中的变体 URL 行会被误当成
+    "分片"反复下载（每周期只有几百字节），任务看似在跑、实际没有拉到流。"""
+
+
 class HlsDownloader:
     """HLS 协议辅助类：解析播放列表、下载分片。"""
 
@@ -65,7 +73,10 @@ class HlsDownloader:
 
     async def fetch_segment_list(self, session: aiohttp.ClientSession,
                                   variant_url: str) -> list[tuple[str, float]]:
-        """获取变体 m3u8，返回 (分片URL, 时长秒数) 元组列表。"""
+        """获取变体 m3u8，返回 (分片URL, 时长秒数) 元组列表。
+
+        若服务端回退返回 master playlist（含 #EXT-X-STREAM-INF），抛出
+        MasterPlaylistError，由调用方重新解析流地址，绝不按分片解析。"""
         try:
             async with session.get(variant_url) as resp:
                 if resp.status != 200:
@@ -75,6 +86,10 @@ class HlsDownloader:
         except Exception as e:
             logger.error(f"获取分片列表失败: {e}")
             return []
+
+        # master playlist 回退（token 失效/会话重置时的常见表现）
+        if "#EXT-X-STREAM-INF" in content:
+            raise MasterPlaylistError(f"变体地址返回了 master playlist: {variant_url[:80]}")
 
         segments: list[tuple[str, float]] = []
         lines = content.strip().splitlines()
