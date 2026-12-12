@@ -50,6 +50,12 @@ MEDIA_PLAYLIST = (
 )
 
 
+def test_resolve_stream_url_preserves_hls_ctx_when_bandwidth_is_first():
+    url = "https://cdn.example.com/live/LYTV1.m3u8"
+    variant = asyncio.run(HlsDownloader().resolve_stream_url(FakeSession(MASTER_PLAYLIST), url))
+    assert variant == url + "?hls_ctx=1h94gm84"
+
+
 def test_fetch_segment_list_raises_on_master_fallback():
     """变体地址返回 master playlist 时必须抛 MasterPlaylistError，而不是把
     变体 URL 行解析成"分片"（该 bug 曾导致任务以 ~100B/s 空转）。"""

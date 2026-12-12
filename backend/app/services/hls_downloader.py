@@ -46,7 +46,7 @@ class HlsDownloader:
                 if line.startswith("#EXT-X-STREAM-INF"):
                     # 提取 BANDWIDTH
                     bw = 0
-                    m_tokens = [t.strip() for t in line.split(",")]
+                    m_tokens = [t.strip() for t in line.partition(":")[2].split(",")]
                     for token in m_tokens:
                         if token.startswith("BANDWIDTH="):
                             try:
