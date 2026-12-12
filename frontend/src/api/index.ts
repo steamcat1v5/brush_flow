@@ -118,3 +118,27 @@ export const stopIptvTask = (id: number) =>
 
 export const stopAllIptvTasks = () =>
   client.post('/iptv/tasks/stop-all');
+
+// IPTV 任务监控：回放任务自己下载的分片（不访问上游）
+export interface IptvTaskMonitor {
+  task_id: number;
+  name: string;
+  status: string;
+  running: boolean; // 任务正在拉流
+  channel_id: number;
+  channel_name: string;
+  buffered_segments: number; // 缓冲中的分片数
+  buffered_bytes: number;
+  buffered_seconds: number;
+  target_duration: number;
+  data_kind: string; // ts 可回放；mp4 暂不支持；unknown 不是可识别的视频数据
+  playable: boolean; // 缓冲足够起播
+  last_data_age: number | null; // 距最近一次收到分片数据的秒数
+  stall_after: number; // 超过该秒数没收到数据即视为停滞
+  stalled: boolean;
+  captured_segments: number; // 本次监控期间截留的分片数
+  captured_bytes: number;
+}
+
+export const getIptvTaskMonitor = (id: number) =>
+  client.get<IptvTaskMonitor>(`/iptv/tasks/${id}/monitor`);

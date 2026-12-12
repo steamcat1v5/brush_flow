@@ -1,16 +1,17 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import {
   Button, Card, Modal, Form, Input, InputNumber, Select, Space, Table, Tag,
-  message, Popconfirm, Switch, List, Drawer, Collapse, Empty, Typography, ConfigProvider,
+  message, Popconfirm, Switch, List, Drawer, Collapse, Empty, Typography, ConfigProvider, Tooltip,
 } from 'antd';
 import {
   PlusOutlined, PlayCircleOutlined, StopOutlined,
   DeleteOutlined, StopFilled, EditOutlined, SyncOutlined, EyeOutlined,
-  VideoCameraOutlined, UnorderedListOutlined, FileTextOutlined,
+  VideoCameraOutlined, UnorderedListOutlined, FileTextOutlined, MonitorOutlined,
 } from '@ant-design/icons';
 import Hls from 'hls.js';
 import TaskLogDrawer from '../components/TaskLogDrawer';
 import ScheduleCollapse from '../components/ScheduleCollapse';
+import IptvTaskMonitor, { type MonitorPos } from '../components/IptvTaskMonitor';
 import { formatBytes } from '../utils/format';
 import { statusColors, statusLabels } from '../utils/taskConstants';
 import { usePolling } from '../hooks/usePolling';
@@ -169,6 +170,10 @@ export default function IPTV() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewUrl, setPreviewUrl] = useState('');
   const [previewName, setPreviewName] = useState('');
+
+  // 任务监控浮窗（同一时间只看一个任务）；位置记在页面里，关闭再打开还在原处
+  const [monitorTask, setMonitorTask] = useState<IptvTask | null>(null);
+  const [monitorPos, setMonitorPos] = useState<MonitorPos | null>(null);
 
   // 弹窗
   const [sourceModalOpen, setSourceModalOpen] = useState(false);
@@ -339,6 +344,17 @@ export default function IPTV() {
             <Typography.Link href={record.channel_url} target="_blank">{v}</Typography.Link>
           ) : (
             <span>{v}</span>
+          )}
+          {record.status === 'running' && (
+            <Tooltip title="实时监控：回放任务已下载的分片">
+              <Button
+                type="text"
+                size="small"
+                icon={<MonitorOutlined />}
+                aria-label="实时监控"
+                onClick={() => setMonitorTask(record)}
+              />
+            </Tooltip>
           )}
           {record.channel_url && <RegionTag region={record.channel_region} />}
         </Space>
@@ -639,6 +655,17 @@ export default function IPTV() {
         taskType="iptv"
         taskName={logDrawer.taskName}
       />
+
+      {monitorTask && (
+        <IptvTaskMonitor
+          key={monitorTask.id}
+          taskId={monitorTask.id}
+          taskName={monitorTask.name}
+          pos={monitorPos}
+          onMove={setMonitorPos}
+          onClose={() => setMonitorTask(null)}
+        />
+      )}
     </div>
     </ConfigProvider>
   );

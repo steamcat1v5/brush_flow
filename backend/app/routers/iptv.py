@@ -3,7 +3,7 @@ from datetime import datetime
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,10 +16,11 @@ from app.models.task import TaskStatus
 from app.schemas.iptv import (
     IptvSourceCreate, IptvSourceOut,
     IptvChannelOut,
-    IptvTaskCreate, IptvTaskUpdate, IptvTaskOut,
+    IptvTaskCreate, IptvTaskUpdate, IptvTaskOut, IptvTaskMonitorOut,
 )
 from app.services.m3u_parser import parse_m3u, M3uChannel
 from app.services.iptv_engine import iptv_engine, IPTV_TASK_ID_OFFSET
+from app.services.iptv_monitor import TaskMonitorBuffer
 from app.services.flow_tracker import flow_tracker
 from app.services.task_logger import log_task
 from app.services.scheduler import schedule_task_jobs, remove_task_jobs
@@ -381,6 +382,65 @@ async def stop_all_iptv_tasks(db: AsyncSession = Depends(get_db)):
         task.stopped_at = datetime.now()
     await db.commit()
     return {"ok": True, "stopped_count": len(tasks)}
+
+
+# ---- IPTV Task 监控 ----
+
+def _get_task_monitor(task_id: int) -> TaskMonitorBuffer:
+    """取正在运行任务的监控缓冲。查询即视为有人在看，引擎随之开始截留分片。"""
+    runner = iptv_engine.get_runner(task_id)
+    if not runner:
+        raise HTTPException(404, "任务未运行，无监控数据")
+    runner.monitor.touch()
+    return runner.monitor
+
+
+@router.get("/tasks/{task_id}/monitor", response_model=IptvTaskMonitorOut)
+async def get_iptv_task_monitor(task_id: int, db: AsyncSession = Depends(get_db)):
+    """任务监控状态。缓冲的是任务自己下载的分片，不再访问上游拉流。"""
+    task = await get_or_404(db, IptvTask, task_id, "任务不存在")
+    runner = iptv_engine.get_runner(task_id)
+    if not runner:
+        return IptvTaskMonitorOut(
+            task_id=task.id, name=task.name, status=task.status, running=False,
+            channel_id=task.channel_id,
+        )
+
+    runner.monitor.touch()
+    channel = await db.get(IptvChannel, runner.current_channel_id)
+    return IptvTaskMonitorOut(
+        task_id=task.id, name=task.name, status=runner.status,
+        running=runner.status == TaskStatus.RUNNING.value,
+        channel_id=runner.current_channel_id,
+        channel_name=channel.name if channel else "",
+        **runner.monitor.snapshot(),
+    )
+
+
+@router.get("/tasks/{task_id}/monitor/playlist.m3u8")
+async def get_iptv_task_monitor_playlist(task_id: int):
+    """监控播放列表：由任务已下载的分片合成。"""
+    playlist = _get_task_monitor(task_id).playlist()
+    if playlist is None:
+        raise HTTPException(404, "暂无可播放的分片")
+    return Response(
+        content=playlist,
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/tasks/{task_id}/monitor/segments/{seq}.ts")
+async def get_iptv_task_monitor_segment(task_id: int, seq: int):
+    """监控分片：返回任务当时下载到的字节。"""
+    seg = _get_task_monitor(task_id).get(seq)
+    if seg is None:
+        raise HTTPException(404, "分片已滑出缓冲")
+    return Response(
+        content=seg.data,
+        media_type="video/mp2t",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/stream/{path:path}")

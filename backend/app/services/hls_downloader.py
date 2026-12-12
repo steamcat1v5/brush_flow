@@ -123,8 +123,11 @@ class HlsDownloader:
         limiter: TokenBucket | None = None,
         global_limiter: TokenBucket | None = None,
         stop_event: asyncio.Event | None = None,
+        sink: Callable[[bytes], None] | None = None,
     ) -> int:
-        """下载单个 .ts 分片，流式读取并丢弃，返回下载字节数。"""
+        """下载单个 .ts 分片，流式读取并丢弃，返回下载字节数。
+
+        sink: 可选，每读到一个数据块就回调一次（任务监控截留分片用）。"""
         total = 0
         try:
             async with session.get(segment_url) as resp:
@@ -139,6 +142,8 @@ class HlsDownloader:
                     chunk_size = len(chunk)
                     total += chunk_size
                     flow_callback(chunk_size)
+                    if sink:
+                        sink(chunk)
 
                     # 任务限速
                     if limiter:

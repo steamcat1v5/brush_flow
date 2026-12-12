@@ -4,6 +4,8 @@
 不依赖数据库与真实网络。"""
 import asyncio
 import logging
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 from app.services import iptv_engine as iptv_engine_mod
 from app.services.hls_downloader import MasterPlaylistError
@@ -15,9 +17,13 @@ SEG_URL = "https://fake.example/live/seg1.ts"
 class ScriptedDownloader:
     """按脚本依次响应 fetch_segment_list；脚本耗尽后恒返回分片列表。"""
 
+    # 每个分片的"下载内容"：同步字节位置正确的假 MPEG-TS 分片
+    PAYLOAD = b"".join(b"\x47" + b"\x01" * 187 for _ in range(3))
+
     def __init__(self, script):
         self.script = list(script)
         self.resolve_calls = 0
+        self.sinks = []  # 每次下载时引擎传入的 sink（None 表示未截留）
 
     async def resolve_stream_url(self, session, url):
         self.resolve_calls += 1
@@ -30,7 +36,10 @@ class ScriptedDownloader:
         return [(SEG_URL, 1.0)]
 
     async def download_segment(self, session, segment_url, flow_callback,
-                               limiter=None, global_limiter=None, stop_event=None):
+                               limiter=None, global_limiter=None, stop_event=None, sink=None):
+        self.sinks.append(sink)
+        if sink:
+            sink(self.PAYLOAD)
         flow_callback(1234)
         return 1234
 
@@ -39,12 +48,14 @@ async def fake_log_task(task_id, task_type, level, message):
     return None
 
 
-async def run_scenario(monkeypatch, caplog, script, run_seconds):
+async def run_scenario(monkeypatch, caplog, script, run_seconds, before_start=None):
     fake = ScriptedDownloader(script)
     monkeypatch.setattr(iptv_engine_mod, "hls_downloader", fake)
     monkeypatch.setattr(iptv_engine_mod, "log_task", fake_log_task)
 
     runner = IptvTaskRunner(task_id=901, hls_url="https://fake.example/live.m3u8")
+    if before_start:
+        before_start(runner)
     try:
         with caplog.at_level(logging.INFO, logger="app.services.iptv_engine"):
             await runner.start()
@@ -71,3 +82,131 @@ def test_consecutive_fallbacks_trigger_session_rebuild(monkeypatch, caplog):
     # 初始解析 + 3 次回退中的 2 次重解析 + 重建后的 1 次解析 = 4 次
     assert fake.resolve_calls == 4
     assert any("重建下载会话" in r.message for r in caplog.records)
+
+
+# ---- 任务监控：截留任务自己下载的分片 ----
+
+def test_monitor_receives_segments_only_while_watched(monkeypatch, caplog):
+    """有人在看监控：分片字节进入监控缓冲；没人看：读完即丢，不多占内存。"""
+    runners = []
+
+    def keep_and_watch(runner):
+        runners.append(runner)
+        runner.monitor.touch()
+
+    def keep(runner):
+        runners.append(runner)
+
+    watched = asyncio.run(run_scenario(monkeypatch, caplog, [], 0.5, before_start=keep_and_watch))
+    unwatched = asyncio.run(run_scenario(monkeypatch, caplog, [], 0.5, before_start=keep))
+
+    # 有人看：下载器收到截留回调，缓冲里就是任务下载到的字节
+    assert watched.sinks and all(callable(s) for s in watched.sinks)
+    monitor = runners[0].monitor
+    seg = monitor.get(0)
+    assert seg is not None and seg.data == ScriptedDownloader.PAYLOAD
+    assert monitor.snapshot()["data_kind"] == "ts"
+    assert "segments/0.ts" in monitor.playlist()
+
+    # 没人看：不传截留回调，缓冲为空
+    assert unwatched.sinks and all(s is None for s in unwatched.sinks)
+    assert runners[1].monitor.snapshot()["buffered_segments"] == 0
+
+
+class LiveDownloader(ScriptedDownloader):
+    """模拟持续有新内容的直播流：每次取列表都给出一个没见过的分片。"""
+
+    def __init__(self):
+        super().__init__([])
+        self.count = 0
+
+    async def fetch_segment_list(self, session, variant_url):
+        self.count += 1
+        return [(f"{SEG_URL}?n={self.count}", 0.2)]
+
+    async def download_segment(self, session, segment_url, flow_callback,
+                               limiter=None, global_limiter=None, stop_event=None, sink=None):
+        self.sinks.append(sink)
+        if sink:
+            sink(b"G" + segment_url.encode())  # 内容随地址变化，不会被当成重复分片
+        flow_callback(1)
+        return 1
+
+
+def run_loop(monkeypatch, downloader, runner, body):
+    """用给定的 downloader 驱动真实的主循环，body(runner) 是测试步骤。"""
+    async def go():
+        monkeypatch.setattr(iptv_engine_mod, "hls_downloader", downloader)
+        monkeypatch.setattr(iptv_engine_mod, "log_task", fake_log_task)
+        try:
+            await runner.start()
+            return await body(runner)
+        finally:
+            await runner.stop()
+
+    return asyncio.run(go())
+
+
+def test_monitor_buffer_survives_pause_and_resume(monkeypatch):
+    """任务暂停只是暂不拉流：缓冲原样保留；恢复后新分片接着排，不算流代次变化。"""
+    fake = LiveDownloader()
+
+    async def steps(runner):
+        runner.monitor.touch()
+        await asyncio.sleep(0.5)
+        before = runner.monitor.snapshot()["captured_segments"]
+        await runner.pause()
+        await asyncio.sleep(1.0)
+        paused = runner.monitor.snapshot()["captured_segments"]
+        await runner.resume()
+        await asyncio.sleep(3.5)
+        return before, paused, runner.monitor.snapshot()["captured_segments"], runner.monitor.playlist()
+
+    runner = IptvTaskRunner(task_id=901, hls_url="https://fake.example/live.m3u8")
+    before, paused, resumed, playlist = run_loop(monkeypatch, fake, runner, steps)
+
+    assert before >= 1, "暂停前应已截留到分片"
+    assert paused == before, "暂停期间不应有新分片进入缓冲"
+    assert resumed > paused, "恢复后应继续截留新分片"
+    assert "#EXT-X-DISCONTINUITY" not in playlist.splitlines(), "暂停/恢复不是流地址变化，不应标记跳变"
+    assert "#EXT-X-DISCONTINUITY-SEQUENCE:0" in playlist
+
+
+def test_switching_channel_resets_monitor(monkeypatch):
+    """换台：旧频道的分片清空；新频道的分片接着排，并算作一次流代次变化。"""
+    fake = LiveDownloader()
+    runner = IptvTaskRunner(task_id=901, hls_url="https://fake.example/a.m3u8",
+                            source_id=1, current_channel_id=11)
+    current = SimpleNamespace(id=11, name="当前频道", group_title="",
+                              hls_url="https://fake.example/a.m3u8")
+    other = SimpleNamespace(id=12, name="另一个频道", group_title="",
+                            hls_url="https://fake.example/b.m3u8")
+
+    @asynccontextmanager
+    async def fake_session():
+        # 换台只查一次"同一源下有哪些频道"，不连真实数据库
+        rows = [current, other]
+
+        async def execute(stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows))
+
+        yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(iptv_engine_mod, "async_session", fake_session)
+
+    async def steps(runner):
+        runner.monitor.touch()
+        await asyncio.sleep(0.5)
+        old = [seq for seq in range(10) if runner.monitor.get(seq) is not None]
+        await runner._switch_channel(None)
+        emptied = runner.monitor.playlist()
+        # 引擎每批分片之间要休眠 2 秒多，等它取到下一批
+        await asyncio.sleep(3.0)
+        return old, emptied, runner.monitor.playlist()
+
+    old, emptied, playlist = run_loop(monkeypatch, fake, runner, steps)
+    assert runner.hls_url == "https://fake.example/b.m3u8"
+    assert old, "换台前应有旧频道的分片"
+    assert emptied is None, "换台后旧频道的分片应被清空"
+    assert "#EXT-X-DISCONTINUITY-SEQUENCE:1" in playlist
+    assert "#EXT-X-MEDIA-SEQUENCE:%d" % len(old) in playlist, "序号接着旧频道往下排"

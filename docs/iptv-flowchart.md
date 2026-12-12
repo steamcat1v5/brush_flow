@@ -17,8 +17,10 @@ flowchart TD
     J --> K["请求 Variant m3u8"]
     K --> L["解析 EXTINF 时长和 .ts 分片 URL"]
     L --> M["逐个下载 .ts 分片"]
-    M --> N["流式读取 → 计数字节数 → 丢弃"]
+    M --> N["流式读取 → 计数字节数 → 丢弃（有人看监控时另留一份）"]
     N --> O["写入 flow_tracker 流量统计"]
+    N -.->|"有人在看监控"| NM["监控缓冲：保留最近若干分片"]
+    NM --> NP["监控浮窗播放（不访问上游）"]
     O --> P{"达到目标下载量?"}
     P -->|"是"| Q["任务自动完成"]
     P -->|"否"| R["等待分片时长"]
@@ -37,6 +39,8 @@ flowchart TD
     style A fill:#e1f5fe
     style Q fill:#c8e6c9
     style N fill:#fff3e0
+    style NM fill:#e8f5e9
+    style NP fill:#e8f5e9
 ```
 
 ## 数据流详解
@@ -148,7 +152,7 @@ http://10.223.3.189:80/PLTV/.../42303189.ts?fmt=ts2hls,...&tenantId=8601
 
 ### 第 4 步：下载 .ts 分片
 
-逐个请求 .ts 视频分片，流式读取后丢弃。
+逐个请求 .ts 视频分片，流式读取后丢弃。有人查看任务监控时，下载到的分片会另外留一份在内存里（见下方"任务监控"）。
 
 **请求：**
 ```
@@ -172,6 +176,7 @@ async for chunk in resp.content.iter_chunked(131072):
     chunk_size = len(chunk)       # 累加字节数
     total_downloaded += chunk_size
     flow_tracker.record(task_id, chunk_size)  # 写入流量统计
+    if sink: sink(chunk)                      # 仅有人看监控时：这一块留给监控缓冲
     # chunk 对象随循环迭代被 Python GC 回收，不写盘
 ```
 
@@ -197,6 +202,28 @@ async for chunk in resp.content.iter_chunked(131072):
 **目标量检查：**
 - 每下载一个分片后检查 `total_downloaded >= target_bytes`
 - 达标则设置 `status = "completed"` 并记录日志
+
+---
+
+### 任务监控（复用任务下载的分片）
+
+任务列表里运行中的任务名称后面有"实时监控"图标，点开后浮窗播放的是**任务自己刚下载到的分片**，不是另起一路连接去拉频道源。所以它能直接验证任务是否真的拿到了可播放的数据：任务空转时，浮窗同样没有画面。
+
+```
+IPTV 任务下载分片 ──┬─▶ 计数字节数（原有逻辑，不变）
+                    └─▶ 监控缓冲（仅有人查看时）──▶ GET /api/iptv/tasks/{id}/monitor
+                                                      GET /api/iptv/tasks/{id}/monitor/playlist.m3u8
+                                                      GET /api/iptv/tasks/{id}/monitor/segments/{序号}.ts
+                                                              ↓
+                                                     浏览器 hls.js 播放
+```
+
+- **按需截留**：打开监控后任务才把下载到的分片留一份，停止查看约 90 秒后自动停止并释放内存，平时不多占内存。
+- **有界**：每个任务最多保留最近 16 个分片且合计不超过 16MB，全部在内存里，不写盘。
+- **不访问上游**：监控接口只读缓冲，不产生额外的下行流量，也不影响任务的限速和流量计数。
+- **不重播**：任务每 5 分钟刷新流地址后会把窗口内的分片重下一遍，缓冲按内容去重，浮窗不会把这一段重放一遍。
+- **如实反映状态**：任务暂停/停止、长时间收不到数据、下载到的内容不是视频分片（如 token 失效后上游返回的错误页）时，浮窗直接显示原因，而不是播放过时的画面。
+- **已知限制**：fMP4 分片的频道暂不支持回放（会提示）；上游的 `#EXT-X-DISCONTINUITY`（如广告插播）不透传到监控播放列表。
 
 ---
 

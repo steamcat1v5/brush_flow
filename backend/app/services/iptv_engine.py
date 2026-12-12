@@ -9,6 +9,7 @@ from app.config import settings
 from app.constants import DEFAULT_USER_AGENT
 from app.services.flow_tracker import flow_tracker
 from app.services.hls_downloader import hls_downloader, MasterPlaylistError
+from app.services.iptv_monitor import TaskMonitorBuffer
 from app.services.task_logger import log_task
 from app.services.base_runner import BaseTaskRunner, BaseEngine
 from app.utils.limiter import TokenBucket
@@ -55,6 +56,8 @@ class IptvTaskRunner(BaseTaskRunner):
         self._task: asyncio.Task | None = None
         self._limiter = TokenBucket(speed_limit, speed_limit * 2) if speed_limit > 0 else None
         self._session: aiohttp.ClientSession | None = None
+        # 任务监控缓冲：截留最近下载的分片，供监控浮窗回放验证
+        self.monitor = TaskMonitorBuffer()
 
     async def start(self):
         self.status = TaskStatus.RUNNING.value
@@ -125,6 +128,7 @@ class IptvTaskRunner(BaseTaskRunner):
                                 variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
                                 last_resolve_time = time.monotonic()
                                 seen_segments.clear()
+                                self.monitor.new_generation()
                                 await log_task(self.task_id, "iptv", "info", "流地址已刷新")
                             except Exception as e:
                                 logger.warning(f"IPTV 任务 {self.task_id} 刷新流地址失败: {e}")
@@ -148,6 +152,7 @@ class IptvTaskRunner(BaseTaskRunner):
                             variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
                             last_resolve_time = time.monotonic()
                             seen_segments.clear()
+                            self.monitor.new_generation()
                             fallback_streak += 1
                             if fallback_streak >= 3:
                                 raise SessionRebuildNeeded(
@@ -170,6 +175,7 @@ class IptvTaskRunner(BaseTaskRunner):
                                 variant_url = await hls_downloader.resolve_stream_url(session, self.hls_url)
                                 last_resolve_time = time.monotonic()
                                 seen_segments.clear()
+                                self.monitor.new_generation()
                                 last_progress = time.monotonic()
                             # 直播流：等待新分片
                             logger.debug(f"IPTV 任务 {self.task_id} 无新分片，等待 3s")
@@ -182,11 +188,14 @@ class IptvTaskRunner(BaseTaskRunner):
                             continue
 
                         # 以实时速率逐个下载分片
+                        watched = self.monitor.is_watched()
                         for seg_url, seg_duration in new_segments:
                             if self._stop_event.is_set():
                                 break
                             await self._pause_event.wait()
 
+                            # 有人在看监控时截留分片，否则读完直接丢弃
+                            capture = self.monitor.capture() if watched else None
                             bytes_down = await hls_downloader.download_segment(
                                 session=session,
                                 segment_url=seg_url,
@@ -194,8 +203,13 @@ class IptvTaskRunner(BaseTaskRunner):
                                 limiter=self._limiter,
                                 global_limiter=iptv_engine._global_limiter,
                                 stop_event=self._stop_event,
+                                sink=capture,
                             )
                             self.total_downloaded += bytes_down
+                            self.monitor.mark_data()
+                            # 停止任务会中断下载，截到的是不完整分片，不入缓冲
+                            if capture and not self._stop_event.is_set():
+                                self.monitor.add(capture.chunks, seg_duration)
                             if bytes_down > 0:
                                 logger.debug(f"IPTV 任务 {self.task_id} 下载分片: {bytes_down} bytes, 累计: {self.total_downloaded}")
                             else:
@@ -214,6 +228,9 @@ class IptvTaskRunner(BaseTaskRunner):
                             if self.target_bytes > 0 and self.total_downloaded >= self.target_bytes:
                                 asyncio.create_task(iptv_engine.complete_task(self.task_id))
                                 return
+
+                        if not watched:
+                            self.monitor.release()
 
                         # 模拟实时播放：等待最后一个分片的时长再拉取新分片
                         last_duration = new_segments[-1][1] if new_segments else 5.0
@@ -301,6 +318,7 @@ class IptvTaskRunner(BaseTaskRunner):
 
                 self.hls_url = new_channel.hls_url
                 self.current_channel_id = new_channel.id
+                self.monitor.reset()
                 logger.info(
                     f"IPTV 任务 {self.task_id} 换台: {new_channel.name} ({new_channel.group_title})"
                 )

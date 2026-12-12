@@ -92,3 +92,28 @@ class IptvTaskOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+# ---- IPTV Task Monitor ----
+
+class IptvTaskMonitorOut(BaseModel):
+    """IPTV 任务监控状态：缓冲里是任务自己下载的分片。"""
+
+    task_id: int
+    name: str
+    status: str
+    running: bool  # 任务正在拉流（已暂停为 False）
+    channel_id: int
+    channel_name: str = ""
+    buffered_segments: int = 0
+    buffered_bytes: int = 0
+    buffered_seconds: float = 0.0
+    target_duration: int = 0
+    # 最近一个分片的内容类型：ts 可回放；mp4（fMP4）暂不支持回放；unknown 不是可识别的视频数据
+    data_kind: str = ""
+    playable: bool = False  # 缓冲的分片足够播放器起播
+    last_data_age: Optional[float] = None  # 距最近一次收到数据的秒数；None 表示还没收到过
+    stall_after: float = 0.0  # 超过该秒数没收到数据即视为停滞
+    stalled: bool = False
+    captured_segments: int = 0  # 本次监控期间截留的分片数
+    captured_bytes: int = 0
