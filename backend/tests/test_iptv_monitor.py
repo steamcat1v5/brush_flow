@@ -88,22 +88,62 @@ def test_evicts_oldest_beyond_limit():
     assert "#EXT-X-MEDIA-SEQUENCE:2" in buf.playlist()
 
 
-def test_byte_limit_is_a_hard_cap():
-    """内存上限是硬性的：超出就淘汰最老的，只保证至少留一个分片。"""
+def test_byte_limit_yields_to_playable():
+    """内存上限不能把缓冲压到起播线以下：超出就淘汰最老的，但淘汰后不够起播就停手。"""
     clock = FakeClock()
     big = b"\x00" * (6 * 1024 * 1024)
     buf = watched_buffer(clock, [(10.0, big + bytes([i])) for i in range(4)])
-    assert [seq for seq in range(4) if buf.get(seq) is not None] == [2, 3]
-    assert buf.snapshot()["buffered_bytes"] <= TaskMonitorBuffer.MAX_BYTES
-    # 两个 10 秒分片足够跨过一个取流周期，可以起播
+    # 10 秒的分片要攒够三个（30 秒）才够起播：三个 6MB 分片超出上限也留着，
+    # 第四个来了才淘汰最老的，淘汰到起播线为止
+    assert [seq for seq in range(4) if buf.get(seq) is not None] == [1, 2, 3]
+    assert buf.snapshot()["buffered_bytes"] > TaskMonitorBuffer.MAX_BYTES
     assert buf.snapshot()["playable"] is True
 
-    # 单个分片就超过上限：只留它自己，不多占
-    huge = watched_buffer(clock, [(20.0, b"\x00" * (TaskMonitorBuffer.MAX_BYTES + 1024))])
-    assert huge.snapshot()["buffered_segments"] == 1
-    huge.add([b"\x11" * (TaskMonitorBuffer.MAX_BYTES + 1024)], 20.0)
-    assert huge.snapshot()["buffered_segments"] == 1
-    assert huge.snapshot()["buffered_bytes"] == TaskMonitorBuffer.MAX_BYTES + 1024
+    # 单个分片就超过上限：留着它自己，不会一个都不剩
+    huge = b"\x00" * (TaskMonitorBuffer.MAX_BYTES + 1024)
+    buf = watched_buffer(clock, [(20.0, huge)])
+    assert buf.snapshot()["buffered_segments"] == 1
+    assert buf.snapshot()["buffered_bytes"] == TaskMonitorBuffer.MAX_BYTES + 1024
+
+    # 20 秒的分片起播线是 44 秒：一个、两个都不够，超限也不淘汰；
+    # 够起播之后才照常淘汰到起播线为止
+    buf.add([b"\x11" * len(huge)], 20.0)
+    assert buf.snapshot()["buffered_segments"] == 2
+    assert buf.snapshot()["playable"] is False
+    buf.add([b"\x22" * len(huge)], 20.0)
+    assert buf.snapshot()["playable"] is True
+    buf.add([b"\x33" * len(huge)], 20.0)
+    assert [seq for seq in range(4) if buf.get(seq) is not None] == [1, 2, 3]
+
+
+def test_high_bitrate_channel_is_not_squeezed_below_playable():
+    """两个分片就超过内存上限的高码率频道（实测 CCTV-5HD：10.2 秒一个分片，
+    每个约 11.5MB）：上限若把缓冲压到只剩最新一个，缓存时长永远停在
+    "一个分片"，浮窗会一直缓冲、永远不出画面。"""
+    clock = FakeClock()
+    size = 11_500_000
+    buf = watched_buffer(clock, [])
+    buf.add([ts_segment(1, size)], 10.224)
+    buf.add([ts_segment(2, size)], 10.224)
+    status = buf.snapshot()
+    # 合计 23MB 已超出上限：再淘汰一个就离起播线（26 秒）更远
+    assert status["buffered_segments"] == 2
+    assert status["buffered_bytes"] > TaskMonitorBuffer.MAX_BYTES
+    assert status["playable"] is False
+
+    buf.add([ts_segment(3, size)], 10.224)
+    status = buf.snapshot()
+    assert status["buffered_segments"] == 3
+    assert status["playable"] is True
+
+    # 够起播之后，超出上限的部分照常淘汰，不会越攒越多
+    for n in (4, 5, 6):
+        buf.add([ts_segment(n, size)], 10.224)
+        status = buf.snapshot()
+        assert status["buffered_segments"] == 3
+        assert status["playable"] is True
+    assert [seq for seq in range(6) if buf.get(seq) is not None] == [3, 4, 5]
+    assert "#EXT-X-MEDIA-SEQUENCE:3" in buf.playlist()
 
 
 def test_playlist_marks_discontinuity_between_generations():
@@ -143,7 +183,8 @@ def test_reset_clears_old_channel_but_sequence_continues():
 
 
 def test_playable_needs_one_cycle_of_headroom():
-    """任务每批分片之间有休眠，缓冲不足以跨过一个取流周期时不能起播。"""
+    """播放器起播后约两个分片时长才重取播放列表，期间只能靠手里已有的分片：
+    缓冲不够跨过这段时间时不能起播。"""
     clock = FakeClock()
     buf = watched_buffer(clock, [(1.0, ts_segment(i)) for i in range(3)])
     assert buf.snapshot()["playable"] is False
@@ -154,12 +195,13 @@ def test_playable_needs_one_cycle_of_headroom():
     assert buf.snapshot()["playable"] is True
 
 
-def test_playable_needs_more_than_one_segment():
-    """单个分片再长也不起播（来了第二批才有余量）；两个 10 秒分片共 20 秒就够了。"""
+def test_playable_needs_three_ten_second_segments():
+    """10 秒一个分片的流要攒够三个才起播（两个共 20 秒，够不到起播线 26 秒）：
+    播放器起播后约 20 秒才第一次重取播放列表（hls.js 实测），两个分片刚够碰到边。"""
     clock = FakeClock()
-    buf = watched_buffer(clock, [(10.0, ts_segment(1))])
+    buf = watched_buffer(clock, [(10.0, ts_segment(1)), (10.0, ts_segment(2))])
     assert buf.snapshot()["playable"] is False
-    buf.add([ts_segment(2)], 10.0)
+    buf.add([ts_segment(3)], 10.0)
     assert buf.snapshot()["playable"] is True
 
 

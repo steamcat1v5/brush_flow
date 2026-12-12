@@ -113,6 +113,39 @@ def test_monitor_receives_segments_only_while_watched(monkeypatch, caplog):
     assert runners[1].monitor.snapshot()["buffered_segments"] == 0
 
 
+def test_monitor_opened_mid_batch_captures_rest_of_batch(monkeypatch, caplog):
+    """一批分片下到一半时有人打开监控：这一批里还没开始下载的分片就被截到，
+    不用等下一批才开始攒。已经在下载的那个截不全，不截。"""
+
+    class BatchDownloader(ScriptedDownloader):
+        async def fetch_segment_list(self, session, variant_url):
+            return [(SEG_URL, 1.0)] * 3
+
+        async def download_segment(self, session, segment_url, flow_callback,
+                                   limiter=None, global_limiter=None, stop_event=None, sink=None):
+            self.sinks.append(sink)
+            if len(self.sinks) == 1:
+                runner.monitor.touch()  # 第一个分片下载途中才打开监控
+            if sink:
+                n = len(self.sinks)
+                sink(b"".join(b"\x47" + bytes([n]) * 187 for _ in range(3)))
+            flow_callback(1234)
+            return 1234
+
+    def open_midway(r):
+        nonlocal runner, batch
+        runner = r
+        batch = BatchDownloader([])
+        monkeypatch.setattr(iptv_engine_mod, "hls_downloader", batch)
+
+    runner = batch = None
+    asyncio.run(run_scenario(monkeypatch, caplog, [], 0.5, before_start=open_midway))
+    assert len(batch.sinks) == 3
+    assert batch.sinks[0] is None  # 打开监控时它已经在下载
+    assert all(callable(s) for s in batch.sinks[1:])
+    assert runner.monitor.snapshot()["buffered_segments"] == 2
+
+
 class LiveDownloader(ScriptedDownloader):
     """模拟持续有新内容的直播流：每次取列表都给出一个没见过的分片。"""
 

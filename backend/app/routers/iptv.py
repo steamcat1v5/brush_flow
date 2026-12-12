@@ -432,12 +432,14 @@ async def get_iptv_task_monitor_playlist(task_id: int):
 
 @router.get("/tasks/{task_id}/monitor/segments/{seq}.ts")
 async def get_iptv_task_monitor_segment(task_id: int, seq: int):
-    """监控分片：返回任务当时下载到的字节。"""
+    """监控分片：返回任务当时下载到的字节（带 MPEG-1/2 音频的流去掉音频，见 mpegts）。"""
     seg = _get_task_monitor(task_id).get(seq)
     if seg is None:
         raise HTTPException(404, "分片已滑出缓冲")
+    # 改写大分片要几十毫秒，放到线程里，不挡住其他任务的下载循环
+    content = await asyncio.to_thread(seg.for_playback)
     return Response(
-        content=seg.data,
+        content=content,
         media_type="video/mp2t",
         headers={"Cache-Control": "no-store"},
     )

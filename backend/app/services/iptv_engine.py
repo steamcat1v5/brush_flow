@@ -188,14 +188,15 @@ class IptvTaskRunner(BaseTaskRunner):
                             continue
 
                         # 以实时速率逐个下载分片
-                        watched = self.monitor.is_watched()
                         for seg_url, seg_duration in new_segments:
                             if self._stop_event.is_set():
                                 break
                             await self._pause_event.wait()
 
-                            # 有人在看监控时截留分片，否则读完直接丢弃
-                            capture = self.monitor.capture() if watched else None
+                            # 有人在看监控时截留分片，否则读完直接丢弃。逐个分片判断：
+                            # 打开监控时正在下载的这一批，后面的分片也能截到，
+                            # 不用等下一批才开始攒
+                            capture = self.monitor.capture() if self.monitor.is_watched() else None
                             bytes_down = await hls_downloader.download_segment(
                                 session=session,
                                 segment_url=seg_url,
@@ -229,7 +230,7 @@ class IptvTaskRunner(BaseTaskRunner):
                                 asyncio.create_task(iptv_engine.complete_task(self.task_id))
                                 return
 
-                        if not watched:
+                        if not self.monitor.is_watched():
                             self.monitor.release()
 
                         # 模拟实时播放：等待最后一个分片的时长再拉取新分片

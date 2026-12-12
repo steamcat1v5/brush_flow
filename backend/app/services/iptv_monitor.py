@@ -13,8 +13,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
-TS_SYNC = 0x47  # MPEG-TS 包同步字节
-TS_PACKET = 188  # MPEG-TS 包长度
+from app.services.mpegts import TS_PACKET, TS_SYNC, strip_mpeg_audio
+
 MP4_BOX_TYPES = (b"ftyp", b"styp", b"moof", b"moov")
 
 
@@ -33,9 +33,18 @@ class MonitorSegment:
     seq: int          # 分片序号，任务生命周期内单调递增（换台/清空也不回退）
     generation: int   # 流代次：重新解析流地址或换台时递增
     duration: float
-    data: bytes
+    size: int         # 任务下载到的字节数；内存上限按它计
+    data: bytes       # 回放内容，第一次回放时会去掉 MPEG-1/2 音频而变短
     cc: int           # 该分片之前出现过的流代次变化次数（HLS 的跳变序号）
     kind: str         # detect_kind 的结果
+    prepared: bool = False  # data 是否已处理成回放内容
+
+    def for_playback(self) -> bytes:
+        """回放用的分片内容。第一次用到时去掉 MPEG-1/2 音频，结果缓存在分片上。"""
+        if not self.prepared:
+            self.data = strip_mpeg_audio(self.data)
+            self.prepared = True
+        return self.data
 
 
 class SegmentCapture:
@@ -57,11 +66,11 @@ class TaskMonitorBuffer:
     """单个 IPTV 任务的分片缓冲，并按需合成直播播放列表。"""
 
     MAX_SEGMENTS = 16  # 最多保留的分片数
-    MAX_BYTES = 16 * 1024 * 1024  # 缓冲内存上限（单个分片超过上限时只保留它自己）
+    MAX_BYTES = 16 * 1024 * 1024  # 缓冲内存上限：超出就淘汰最老的，但不淘汰到起播线以下（见 add）
     LEASE_SECONDS = 90.0  # 最后一次查看后继续截留的时间
     STALL_SECONDS = 20.0  # 这么久没收到任何数据视为停滞
     DEDUPE_WINDOW = 64  # 按内容识别重复分片时回看的分片数
-    CYCLE_SLACK = 4.0  # 任务相邻两批分片的间隔约为「分片时长 + 2~3 秒」
+    PLAY_SLACK = 4.0  # 起播线的余量：任务取完一批分片后还要休眠约「分片时长 + 2~3 秒」
     PLAYLIST_TARGET_FLOOR = 3  # 播放列表里 TARGETDURATION 的下限（秒）
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
@@ -129,20 +138,41 @@ class TaskMonitorBuffer:
 
         seg = MonitorSegment(
             seq=self._next_seq, generation=self._generation,
-            duration=duration, data=data, cc=self._cc, kind=detect_kind(data),
+            duration=duration, size=len(data), data=data, cc=self._cc, kind=detect_kind(data),
         )
         self._next_seq += 1
         self._segments[seg.seq] = seg
-        self._bytes += len(data)
+        self._bytes += seg.size
         self.captured_segments += 1
         self.captured_bytes += len(data)
         self._last_data_at = self._clock()
 
-        # 内存上限是硬性的：再大的分片也只多留它自己一个
-        while (len(self._segments) > self.MAX_SEGMENTS
-               or (self._bytes > self.MAX_BYTES and len(self._segments) > 1)):
-            self._bytes -= len(self._segments.pop(next(iter(self._segments))).data)
+        # 分片个数是硬上限
+        while len(self._segments) > self.MAX_SEGMENTS:
+            self._drop_oldest()
+        # 字节数超出上限时淘汰最老的，但不能淘汰到不够起播：高码率频道两个分片就
+        # 超过上限（8Mbps 的 HD 一个分片就有 11MB），若只留最新的一个，缓存时长永远
+        # 停在"一个分片"，够不到起播线，浮窗会一直停在"缓冲中"。
+        # 再大的单个分片也只留它自己
+        while (self._bytes > self.MAX_BYTES and len(self._segments) > 1
+               and self._enough_to_play(list(self._segments.values())[1:])):
+            self._drop_oldest()
         return True
+
+    def _drop_oldest(self):
+        self._bytes -= self._segments.pop(next(iter(self._segments))).size
+
+    @classmethod
+    def _enough_to_play(cls, segments: list[MonitorSegment]) -> bool:
+        """缓冲时长够不够起播：至少「两个分片时长 + 余量」。
+
+        播放器起播后要过约两个分片时长才第一次重新取播放列表（hls.js 实测），
+        这期间只能靠已经攒下的分片；而任务每批分片下完后要休眠约「分片时长 +
+        2 秒」才取下一批。只攒一个分片跨不过去，两个也刚够碰到取流间隔的边。
+        按时长算而不是按分片个数：分片长就多等一个，分片短就多攒几个。"""
+        buffered_seconds = sum(seg.duration for seg in segments)
+        target = max((math.ceil(seg.duration) for seg in segments), default=0)
+        return buffered_seconds >= 2 * target + cls.PLAY_SLACK
 
     def new_generation(self):
         """重新解析了流地址：后续分片可能来自新的上游会话。"""
@@ -165,11 +195,8 @@ class TaskMonitorBuffer:
         segments = list(self._segments.values())
         buffered_seconds = sum(seg.duration for seg in segments)
         target = max((math.ceil(seg.duration) for seg in segments), default=0)
-        # 任务每批分片下载完后要休眠约「分片时长 + 2 秒」才取下一批。
-        # 起播后没有别的来源补充画面，所以缓冲不足以跨过一个取流周期就不能起播。
-        # 不按分片个数要求：播放器只需 1 个分片就能起播，而按个数卡会让
-        # 分片很大的流在内存上限内永远凑不够数
-        playable = buffered_seconds >= target + self.CYCLE_SLACK
+        # 起播线的来由见 _enough_to_play；字节数上限不会把缓冲压到这条线以下（见 add）
+        playable = self._enough_to_play(segments)
         stall_after = max(self.STALL_SECONDS, 3 * target)
         # 还没收到过数据时，从开始查看的时刻算起
         last_data = self._last_data_at if self._last_data_at is not None else self._watched_since
