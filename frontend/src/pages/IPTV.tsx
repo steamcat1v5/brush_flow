@@ -11,8 +11,11 @@ import {
 import Hls from 'hls.js';
 import TaskLogDrawer from '../components/TaskLogDrawer';
 import ScheduleCollapse from '../components/ScheduleCollapse';
-import IptvTaskMonitor, { type MonitorPos } from '../components/IptvTaskMonitor';
+import IptvTaskMonitor from '../components/IptvTaskMonitor';
+import VideoFloatWindow from '../components/VideoFloatWindow';
 import { formatBytes } from '../utils/format';
+import { defaultWindowPos } from '../utils/floatWindow';
+import type { WindowPos } from '../utils/floatWindow';
 import { statusColors, statusLabels } from '../utils/taskConstants';
 import { usePolling } from '../hooks/usePolling';
 import { useTaskActions, useLogDrawer } from '../hooks/useTaskActions';
@@ -63,6 +66,13 @@ interface IptvTask {
   created_at: string;
 }
 
+/** 一个打开着的频道预览浮窗 */
+interface PreviewWindow {
+  channel: IptvChannel;
+  pos: WindowPos | null;
+  width: number;
+}
+
 // 链接统一样式：平时显示为正文色，悬停时变主题蓝并带点划线
 const linkTheme = {
   components: {
@@ -93,8 +103,12 @@ function RegionTag({ region }: { region: string }) {
 function VideoPreview({ url, onClose }: { url: string; onClose: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  // 播放器出错时的回调走 ref：effect 只在换频道时重跑，回调换了（比如频道列表刷新）
+  // 不必重建播放器
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -150,10 +164,13 @@ function VideoPreview({ url, onClose }: { url: string; onClose: () => void }) {
       controls
       autoPlay
       muted
-      style={{ width: '100%', maxHeight: '70vh', background: '#000' }}
+      style={{ width: '100%', height: '100%', display: 'block', objectFit: 'contain', background: '#000' }}
     />
   );
 }
+
+// 频道预览浮窗的初始宽度（像素）
+const PREVIEW_WIDTH = 480;
 
 // ---- 主页面 ----
 export default function IPTV() {
@@ -167,13 +184,14 @@ export default function IPTV() {
   const [drawerChannels, setDrawerChannels] = useState<IptvChannel[]>([]);
 
   // 视频预览
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState('');
-  const [previewName, setPreviewName] = useState('');
+  // 频道预览浮窗：每个频道一个，可以同时开任意多个。位置和大小只记在页面里
+  const [previews, setPreviews] = useState<PreviewWindow[]>([]);
+  // 叠在最前面的那个浮窗：预览按频道 id 记，任务监控固定记作 'monitor'
+  const [frontKey, setFrontKey] = useState<number | 'monitor' | null>(null);
 
   // 任务监控浮窗（同一时间只看一个任务）；位置记在页面里，关闭再打开还在原处
   const [monitorTask, setMonitorTask] = useState<IptvTask | null>(null);
-  const [monitorPos, setMonitorPos] = useState<MonitorPos | null>(null);
+  const [monitorPos, setMonitorPos] = useState<WindowPos | null>(null);
 
   // 弹窗
   const [sourceModalOpen, setSourceModalOpen] = useState(false);
@@ -223,9 +241,32 @@ export default function IPTV() {
 
   // ---- 视频预览 ----
   const handlePreview = (channel: IptvChannel) => {
-    setPreviewUrl(channel.hls_url);
-    setPreviewName(channel.name);
-    setPreviewOpen(true);
+    setPreviews((list) => {
+      // 同一个频道只开一个：已经开着就只是把它提到最前
+      if (list.some((p) => p.channel.id === channel.id)) return list;
+      // 新开的和已有的错开叠放，先前开的不被它盖住
+      return [...list, { channel, pos: defaultWindowPos(PREVIEW_WIDTH, list.length), width: PREVIEW_WIDTH }];
+    });
+    setFrontKey(channel.id);
+  };
+  const updatePreview = (channelId: number, change: Partial<Pick<PreviewWindow, 'pos' | 'width'>>) => {
+    setPreviews((list) => list.map((p) => (p.channel.id === channelId ? { ...p, ...change } : p)));
+  };
+  // 关掉叠在最前面的浮窗后，让原来紧挨着它下面的那个顶上，免得剩下的浮窗都要先点一下
+  // "激活"才能操作。浮窗不分先后时监控排在预览后面渲染、盖着预览，所以有监控浮窗就是
+  // 它，否则是最后开的那个预览
+  const closePreview = (channelId: number) => {
+    if (frontKey === channelId) {
+      const rest = previews.filter((p) => p.channel.id !== channelId);
+      setFrontKey(monitorTask ? 'monitor' : rest.length > 0 ? rest[rest.length - 1].channel.id : null);
+    }
+    setPreviews((list) => list.filter((p) => p.channel.id !== channelId));
+  };
+  const closeMonitor = () => {
+    setMonitorTask(null);
+    if (frontKey === 'monitor') {
+      setFrontKey(previews.length > 0 ? previews[previews.length - 1].channel.id : null);
+    }
   };
 
   // ---- 从抽屉快速创建任务 ----
@@ -352,7 +393,7 @@ export default function IPTV() {
                 size="small"
                 icon={<MonitorOutlined />}
                 aria-label="实时监控"
-                onClick={() => setMonitorTask(record)}
+                onClick={() => { setMonitorTask(record); setFrontKey('monitor'); }}
               />
             </Tooltip>
           )}
@@ -493,6 +534,8 @@ export default function IPTV() {
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         width={560}
+        // 列表上要能开着预览浮窗（999），边挑频道边看：抽屉压到它下面。弹窗（1000）仍在最上层
+        zIndex={900}
       >
         {drawerChannels.length === 0 ? (
           <Empty description="暂无频道" />
@@ -536,25 +579,23 @@ export default function IPTV() {
         )}
       </Drawer>
 
-      {/* 视频预览弹窗 */}
-      <Modal
-        title={`预览: ${previewName}`}
-        open={previewOpen}
-        onCancel={() => {
-          setPreviewOpen(false);
-          setPreviewUrl('');
-        }}
-        footer={null}
-        destroyOnHidden
-        width={720}
-      >
-        {previewOpen && previewUrl && (
-          <VideoPreview url={previewUrl} onClose={() => {
-            setPreviewOpen(false);
-            setPreviewUrl('');
-          }} />
-        )}
-      </Modal>
+      {/* 视频预览浮窗：可以同时开多个，每个频道一个 */}
+      {previews.map(({ channel, pos, width }) => (
+        <VideoFloatWindow
+          key={channel.id}
+          title={`预览: ${channel.name}`}
+          footer={channel.group_title}
+          pos={pos}
+          onMove={(next) => updatePreview(channel.id, { pos: next })}
+          width={width}
+          onResize={(next) => updatePreview(channel.id, { width: next })}
+          onRaise={() => setFrontKey(channel.id)}
+          active={frontKey === channel.id}
+          onClose={() => closePreview(channel.id)}
+        >
+          <VideoPreview url={channel.hls_url} onClose={() => closePreview(channel.id)} />
+        </VideoFloatWindow>
+      ))}
 
       {/* 添加源弹窗 */}
       <Modal
@@ -663,7 +704,9 @@ export default function IPTV() {
           taskName={monitorTask.name}
           pos={monitorPos}
           onMove={setMonitorPos}
-          onClose={() => setMonitorTask(null)}
+          onRaise={() => setFrontKey('monitor')}
+          active={frontKey === 'monitor'}
+          onClose={closeMonitor}
         />
       )}
     </div>

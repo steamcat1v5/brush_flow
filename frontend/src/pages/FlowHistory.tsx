@@ -3,25 +3,11 @@ import { useSearchParams } from 'react-router-dom';
 import { Card, Radio, Space, Table, Tag, Tabs, Switch } from 'antd';
 import { getFlowSummary, getTaskLogs } from '../api';
 import FlowChart from '../components/FlowChart';
+import { usePersistedState } from '../hooks/usePersistedState';
 import type { TaskLogEntry } from '../types/task';
 import { levelColors } from '../types/task';
 
 type Period = 'hour' | 'day' | 'week' | 'month';
-
-function usePersistedState<T>(key: string, defaultValue: T): [T, (v: T | ((prev: T) => T)) => void] {
-  const [value, setValue] = useState<T>(() => {
-    const stored = localStorage.getItem(key);
-    return stored !== null ? (JSON.parse(stored) as T) : defaultValue;
-  });
-  const persistedSetValue = (v: T | ((prev: T) => T)) => {
-    setValue((prev) => {
-      const next = v instanceof Function ? v(prev) : v;
-      localStorage.setItem(key, JSON.stringify(next));
-      return next;
-    });
-  };
-  return [value, persistedSetValue];
-}
 
 export default function FlowHistory() {
   const [searchParams] = useSearchParams();

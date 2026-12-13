@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import { createPortal } from 'react-dom';
-import { Button, Spin, Tag, Tooltip } from 'antd';
+import { Spin, Tag } from 'antd';
 import {
-  CloseOutlined, DisconnectOutlined, HolderOutlined, PauseCircleOutlined, StopOutlined,
-  WarningOutlined,
+  DisconnectOutlined, PauseCircleOutlined, StopOutlined, WarningOutlined,
 } from '@ant-design/icons';
 import Hls from 'hls.js';
 import { getIptvTaskMonitor } from '../api';
 import type { IptvTaskMonitor as MonitorStatus } from '../api';
+import { usePersistedState } from '../hooks/usePersistedState';
 import type { MpegAudioSupport } from '../utils/mpegAudioProbe';
 import { statusColors, statusLabels } from '../utils/taskConstants';
 import { MONITOR_HLS_CONFIG, canPlayMpegAudio } from '../utils/mpegAudioProbe';
+import VideoFloatWindow from './VideoFloatWindow';
+import { WINDOW_DEFAULT_WIDTH, WINDOW_MIN_WIDTH } from '../utils/floatWindow';
+import type { WindowPos } from '../utils/floatWindow';
 
 const POLL_INTERVAL = 3000; // 状态轮询间隔，同时为后端的监控缓冲续租
 const OFFLINE_AFTER_FAILURES = 2; // 连续这么多次取不到状态才提示断连
@@ -19,15 +20,12 @@ const OFFLINE_AFTER_FAILURES = 2; // 连续这么多次取不到状态才提示�
 const UNDECODABLE = ['bufferAddCodecError', 'bufferIncompatibleCodecsError'];
 // 探测浏览器播不播得了带 MPEG 音频的直播流，最多试这么多次；都测不出结论就按播不了处理
 const MAX_PROBE_ATTEMPTS = 3;
-const PANEL_WIDTH = 440;
-const PANEL_MARGIN = 24;
 /** 后端在任务不存在时返回的说明；接口本身不存在（后端是旧版本）时不是这句话 */
 const TASK_GONE_DETAIL = '任务不存在';
 
-export interface MonitorPos {
-  left: number;
-  top: number;
-}
+/** 本地存储里记下的浮窗宽度是否还用得上：不是数字、或小得放不下标题栏的都不要 */
+const isWindowWidth = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= WINDOW_MIN_WIDTH && value <= 7680;
 
 type View =
   | { kind: 'playing' }
@@ -96,8 +94,12 @@ interface IptvTaskMonitorProps {
   taskId: number;
   taskName: string;
   /** 浮窗位置；null 表示停在默认的右下角 */
-  pos: MonitorPos | null;
-  onMove: (pos: MonitorPos) => void;
+  pos: WindowPos | null;
+  onMove: (pos: WindowPos) => void;
+  /** 点到浮窗上时调用：和频道预览叠在一起时，被点的那个提到最前 */
+  onRaise?: () => void;
+  /** 是否在最前面 */
+  active?: boolean;
   onClose: () => void;
 }
 
@@ -108,15 +110,18 @@ interface IptvTaskMonitorProps {
  * 可播放的数据时这里同样放不出来，因此可以用它验证任务确实在拿到有效视频流。
  * 切换监控的任务时由父组件换 key 重建，状态随之重置。
  */
-export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose }: IptvTaskMonitorProps) {
+export default function IptvTaskMonitor({
+  taskId, taskName, pos, onMove, onRaise, active, onClose,
+}: IptvTaskMonitorProps) {
   const [status, setStatus] = useState<MonitorStatus | null>(null);
   const [taskGone, setTaskGone] = useState(false);
   const [offline, setOffline] = useState(false); // 连续多次取不到状态（服务端不可达）
   const [playerError, setPlayerError] = useState<PlayerError | null>(null);
   // 这个浏览器播不播得了带 MPEG 音频的直播流；null 表示还没有可用的结论
   const [mpegAudio, setMpegAudio] = useState<MpegAudioSupport | null>(null);
+  // 浮窗宽度记在浏览器本地存储里：拉过一次之后，下次打开还是这个大小
+  const [width, setWidth] = usePersistedState('iptv_monitor_width', WINDOW_DEFAULT_WIDTH, isWindowWidth);
 
-  const panelRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const nativeRef = useRef(false); // 走浏览器原生 HLS（Safari）时为 true
@@ -126,7 +131,6 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
   // 上一次尝试创建播放器时对应的状态。每次轮询拿到的是新对象，借此让出错后的
   // 重建每次轮询最多一次，而不是销毁后立刻重建、再出错、再重建
   const attemptedForRef = useRef<MonitorStatus | null>(null);
-  const dragRef = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
 
   const destroyPlayer = useCallback(() => {
     userPausedRef.current = false;
@@ -264,30 +268,6 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
   };
   const handlePlay = () => { userPausedRef.current = false; };
 
-  // ---- 拖动 ----
-  const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
-    // 关闭按钮上的按下不当作拖动
-    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
-    const rect = panelRef.current!.getBoundingClientRect();
-    dragRef.current = { x: e.clientX, y: e.clientY, left: rect.left, top: rect.top };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-  const handleDragMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    const panel = panelRef.current!;
-    const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
-    const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
-    onMove({
-      left: Math.min(Math.max(0, drag.left + e.clientX - drag.x), maxLeft),
-      top: Math.min(Math.max(0, drag.top + e.clientY - drag.y), maxTop),
-    });
-  };
-  const handleDragEnd = () => { dragRef.current = null; };
-
-  const panelStyle: CSSProperties = pos
-    ? { left: pos.left, top: pos.top }
-    : { right: PANEL_MARGIN, bottom: PANEL_MARGIN };
   const lastDataAge = status?.last_data_age;
   // 有画面可放、但还没测出浏览器播不播得了带 MPEG 音频的流：先不建播放器，等结论
   const probing = playing && mpegAudio === null && Hls.isSupported();
@@ -298,82 +278,51 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
       : playerError
         ? playerErrorText(playerError)
         : '';
+  const footerText = `${status?.channel_name ? `频道: ${status.channel_name} · ` : ''}已缓存 ${status?.buffered_segments ?? 0} 个分片${lastDataAge != null ? ` · ${Math.floor(lastDataAge)} 秒前收到数据` : ''}`;
 
-  return createPortal(
-    <div
-      ref={panelRef}
-      style={{
-        ...panelStyle,
-        position: 'fixed',
-        width: `min(${PANEL_WIDTH}px, calc(100vw - ${2 * PANEL_MARGIN}px))`,
-        zIndex: 999,
-        background: '#fff',
-        borderRadius: 8,
-        overflow: 'hidden',
-        boxShadow: '0 6px 16px rgba(0,0,0,0.08), 0 3px 6px -4px rgba(0,0,0,0.12), 0 9px 28px 8px rgba(0,0,0,0.05)',
-      }}
-    >
-      <div
-        onPointerDown={handleDragStart}
-        onPointerMove={handleDragMove}
-        onPointerUp={handleDragEnd}
-        onPointerCancel={handleDragEnd}
-        style={{
-          display: 'flex', alignItems: 'center', gap: 8, padding: '0 8px 0 12px', height: 40,
-          cursor: 'move', userSelect: 'none', touchAction: 'none',
-          borderBottom: '1px solid #f0f0f0',
-        }}
-      >
-        <HolderOutlined style={{ color: '#999' }} />
-        <span
-          title={taskName}
-          style={{ flex: 1, minWidth: 0, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-        >
-          监控: {taskName}
-        </span>
+  return (
+    <VideoFloatWindow
+      title={`监控: ${taskName}`}
+      headerExtra={
         <Tag color={statusColors[status?.status || ''] || 'default'} style={{ marginInlineEnd: 0 }}>
           {statusLabels[status?.status || ''] || '连接中'}
         </Tag>
-        <Tooltip title="关闭监控">
-          <Button type="text" size="small" icon={<CloseOutlined />} onClick={onClose} />
-        </Tooltip>
-      </div>
-
-      <div style={{ position: 'relative', aspectRatio: '16 / 9', background: '#000' }}>
-        <video
-          ref={videoRef}
-          muted
-          autoPlay
-          playsInline
-          controls
-          onPointerDown={markVideoInput}
-          onKeyDown={markVideoInput}
-          onPause={handlePause}
-          onPlay={handlePlay}
-          style={{ width: '100%', height: '100%', display: 'block', objectFit: 'contain' }}
-        />
-        {(view.kind !== 'playing' || playerError || probing) && (
-          <div
-            style={{
-              position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
-              alignItems: 'center', justifyContent: 'center', gap: 10, padding: 16,
-              color: '#fff', textAlign: 'center', fontSize: 13, background: 'rgba(0,0,0,0.55)',
-            }}
-          >
-            {(view.kind === 'buffering' || probing) && <Spin />}
-            {view.kind === 'notice' && <span style={{ fontSize: 22 }}>{NOTICE_ICONS[view.tone]}</span>}
-            {view.kind === 'playing' && playerError && <span style={{ fontSize: 22 }}><WarningOutlined /></span>}
-            <span>{overlayText}</span>
-          </div>
-        )}
-      </div>
-
-      <div style={{ padding: '4px 12px', fontSize: 12, color: '#999', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        {status?.channel_name ? `频道: ${status.channel_name} · ` : ''}
-        已缓存 {status?.buffered_segments ?? 0} 个分片
-        {lastDataAge != null ? ` · ${Math.floor(lastDataAge)} 秒前收到数据` : ''}
-      </div>
-    </div>,
-    document.body,
+      }
+      footer={footerText}
+      pos={pos}
+      onMove={onMove}
+      onRaise={onRaise}
+      active={active}
+      width={width}
+      onResize={setWidth}
+      onClose={onClose}
+    >
+      <video
+        ref={videoRef}
+        muted
+        autoPlay
+        playsInline
+        controls
+        onPointerDown={markVideoInput}
+        onKeyDown={markVideoInput}
+        onPause={handlePause}
+        onPlay={handlePlay}
+        style={{ width: '100%', height: '100%', display: 'block', objectFit: 'contain' }}
+      />
+      {(view.kind !== 'playing' || playerError || probing) && (
+        <div
+          style={{
+            position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+            alignItems: 'center', justifyContent: 'center', gap: 10, padding: 16,
+            color: '#fff', textAlign: 'center', fontSize: 13, background: 'rgba(0,0,0,0.55)',
+          }}
+        >
+          {(view.kind === 'buffering' || probing) && <Spin />}
+          {view.kind === 'notice' && <span style={{ fontSize: 22 }}>{NOTICE_ICONS[view.tone]}</span>}
+          {view.kind === 'playing' && playerError && <span style={{ fontSize: 22 }}><WarningOutlined /></span>}
+          <span>{overlayText}</span>
+        </div>
+      )}
+    </VideoFloatWindow>
   );
 }
