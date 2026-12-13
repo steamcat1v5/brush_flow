@@ -173,6 +173,16 @@ def test_playlist_target_duration_has_floor():
     assert buf.snapshot()["target_duration"] == 12
 
 
+def test_playlist_passes_options_to_segment_urls():
+    """播放端取列表时带的参数原样接到每个分片地址后面，分片接口据此决定怎么回放。"""
+    clock = FakeClock()
+    buf = watched_buffer(clock, [(1.0, ts_segment(1)), (1.0, ts_segment(2))])
+    assert buf.playlist().splitlines()[-2:] == ["#EXTINF:1.000,", "segments/1.ts"]
+    stripped = buf.playlist(segment_query="?strip_mpeg=1").splitlines()
+    assert stripped[-4:] == ["#EXTINF:1.000,", "segments/0.ts?strip_mpeg=1",
+                             "#EXTINF:1.000,", "segments/1.ts?strip_mpeg=1"]
+
+
 def test_reset_clears_old_channel_but_sequence_continues():
     clock = FakeClock()
     buf = watched_buffer(clock, [(1.0, ts_segment(1)), (1.0, ts_segment(2))])

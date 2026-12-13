@@ -9,19 +9,20 @@ import {
 import Hls from 'hls.js';
 import { getIptvTaskMonitor } from '../api';
 import type { IptvTaskMonitor as MonitorStatus } from '../api';
+import type { MpegAudioSupport } from '../utils/mpegAudioProbe';
 import { statusColors, statusLabels } from '../utils/taskConstants';
+import { MONITOR_HLS_CONFIG, canPlayMpegAudio } from '../utils/mpegAudioProbe';
 
 const POLL_INTERVAL = 3000; // 状态轮询间隔，同时为后端的监控缓冲续租
 const OFFLINE_AFTER_FAILURES = 2; // 连续这么多次取不到状态才提示断连
 // 浏览器解不了这个流的编码（如 H.265 画面、AC-3 声音）：重试也一样，不再反复尝试
 const UNDECODABLE = ['bufferAddCodecError', 'bufferIncompatibleCodecsError'];
+// 探测浏览器播不播得了带 MPEG 音频的直播流，最多试这么多次；都测不出结论就按播不了处理
+const MAX_PROBE_ATTEMPTS = 3;
 const PANEL_WIDTH = 440;
 const PANEL_MARGIN = 24;
 /** 后端在任务不存在时返回的说明；接口本身不存在（后端是旧版本）时不是这句话 */
 const TASK_GONE_DETAIL = '任务不存在';
-// 起播点离直播沿的秒数。远大于缓冲时长，播放器会钳到缓冲里最老的片段：
-// 任务是分批下载分片的，从最老的片段起播才能攒下足够余量，不必每批都等
-const START_AT_OLDEST = 1e6;
 
 export interface MonitorPos {
   left: number;
@@ -112,6 +113,8 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
   const [taskGone, setTaskGone] = useState(false);
   const [offline, setOffline] = useState(false); // 连续多次取不到状态（服务端不可达）
   const [playerError, setPlayerError] = useState<PlayerError | null>(null);
+  // 这个浏览器播不播得了带 MPEG 音频的直播流；null 表示还没有可用的结论
+  const [mpegAudio, setMpegAudio] = useState<MpegAudioSupport | null>(null);
 
   const panelRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -170,6 +173,25 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
   // 卸载时销毁播放器
   useEffect(() => () => destroyPlayer(), [destroyPlayer]);
 
+  // 浏览器播不播得了带 MPEG 音频的直播流：打开监控就开始测，结论赶在缓冲攒够之前出来。
+  // 没有结论多半是因为标签页在后台（浏览器会暂停后台里的静音视频，看不到播放进度），
+  // 等页面重新可见时再测；连着几次都测不出就按播不了处理。
+  // 走浏览器原生 HLS 的环境不经过 hls.js，不需要测，也没有 MSE 可测
+  useEffect(() => {
+    if (mpegAudio !== null || !Hls.isSupported()) return;
+    let attempts = 0;
+    const probe = () => {
+      if (document.hidden) return;
+      attempts += 1;
+      canPlayMpegAudio().then((result) => {
+        setMpegAudio(result !== 'unknown' || attempts >= MAX_PROBE_ATTEMPTS ? result : null);
+      });
+    };
+    probe();
+    document.addEventListener('visibilitychange', probe);
+    return () => document.removeEventListener('visibilitychange', probe);
+  }, [mpegAudio]);
+
   const view = describe(status, taskGone, offline);
   const playing = view.kind === 'playing';
   // 只有任务不再拉流（已停止/完成/被删除）时缓冲才作废。后端的 running 对"已暂停"
@@ -196,19 +218,14 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
         return;
       }
       if (playerError && (!playerError.retryable || attemptedForRef.current === status)) return;
-      attemptedForRef.current = status;
 
       const playlistUrl = `/api/iptv/tasks/${taskId}/monitor/playlist.m3u8`;
       if (Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: false,
-          lowLatencyMode: false,
-          liveDurationInfinity: true,
-          liveSyncDuration: START_AT_OLDEST,
-          maxBufferLength: 30,
-          maxMaxBufferLength: 60,
-          backBufferLength: 15,
-        });
+        // 带 MPEG 音频的流，播不了的浏览器（Chromium 系）要让后端去掉音频才播得动，播得了的
+        // （Safari）则保留声音。播不播得了要实测，没有结论之前先不建播放器，有了这里再走一遍
+        if (mpegAudio === null) return;
+        attemptedForRef.current = status;
+        const hls = new Hls(MONITOR_HLS_CONFIG);
         // 播放列表加载成功才算恢复，提示随之消失
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           setPlayerError(null);
@@ -220,11 +237,11 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
           const detail = data.details || '未知错误';
           setPlayerError({ detail, retryable: !UNDECODABLE.includes(detail) });
         });
-        hls.loadSource(playlistUrl);
+        hls.loadSource(mpegAudio === 'playable' ? playlistUrl : `${playlistUrl}?strip_mpeg=1`);
         hls.attachMedia(video);
         hlsRef.current = hls;
       } else {
-        // Safari：浏览器原生支持 HLS
+        // 走浏览器原生 HLS（如 iPhone 上的 Safari）：MPEG 音频也播得了，分片原样回放
         nativeRef.current = true;
         video.src = playlistUrl;
         video.play().catch(() => {});
@@ -232,7 +249,7 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
     } else if (!video.paused) {
       video.pause();
     }
-  }, [playing, stopped, taskId, status, playerError, destroyPlayer]);
+  }, [playing, stopped, taskId, status, playerError, mpegAudio, destroyPlayer]);
 
   // 只有用户在视频上的操作（控制条、空格键）导致的暂停才保留。点一下会切换播放/暂停：
   // "原本在播、点完就停了"才是用户主动暂停；原本停着、点完刚播又被浏览器暂停的不算
@@ -272,6 +289,15 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
     ? { left: pos.left, top: pos.top }
     : { right: PANEL_MARGIN, bottom: PANEL_MARGIN };
   const lastDataAge = status?.last_data_age;
+  // 有画面可放、但还没测出浏览器播不播得了带 MPEG 音频的流：先不建播放器，等结论
+  const probing = playing && mpegAudio === null && Hls.isSupported();
+  const overlayText = probing
+    ? '正在确认浏览器能否播放这个流…'
+    : view.kind !== 'playing'
+      ? view.text
+      : playerError
+        ? playerErrorText(playerError)
+        : '';
 
   return createPortal(
     <div
@@ -326,7 +352,7 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
           onPlay={handlePlay}
           style={{ width: '100%', height: '100%', display: 'block', objectFit: 'contain' }}
         />
-        {(view.kind !== 'playing' || playerError) && (
+        {(view.kind !== 'playing' || playerError || probing) && (
           <div
             style={{
               position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
@@ -334,10 +360,10 @@ export default function IptvTaskMonitor({ taskId, taskName, pos, onMove, onClose
               color: '#fff', textAlign: 'center', fontSize: 13, background: 'rgba(0,0,0,0.55)',
             }}
           >
-            {view.kind === 'buffering' && <Spin />}
+            {(view.kind === 'buffering' || probing) && <Spin />}
             {view.kind === 'notice' && <span style={{ fontSize: 22 }}>{NOTICE_ICONS[view.tone]}</span>}
             {view.kind === 'playing' && playerError && <span style={{ fontSize: 22 }}><WarningOutlined /></span>}
-            <span>{view.kind !== 'playing' ? view.text : playerError ? playerErrorText(playerError) : ''}</span>
+            <span>{overlayText}</span>
           </div>
         )}
       </div>

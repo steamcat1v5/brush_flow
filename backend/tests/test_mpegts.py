@@ -1,6 +1,7 @@
 """MPEG-TS 去掉 MPEG-1/2 音频的测试。
 
-浏览器解不了 MP2 音频，带着它整路播放会静默卡死，所以监控回放前要把音频拿掉。
+带 MP2 音频的直播流 Chromium 系浏览器播不了，带着它画面会卡死；所以播不了的浏览器
+回放前要把音频拿掉，播得了的（Safari）则保留声音。
 重点是改写后的分片必须还是合法的 TS：PMT 的长度和 CRC 要对，其余的包一个字节
 都不能变。"""
 from app.services import mpegts
@@ -171,14 +172,26 @@ def test_leaves_unrecognized_input_untouched():
     assert strip_mpeg_audio(corrupt) is corrupt
 
 
-def test_monitor_segment_serves_without_mpeg_audio():
-    """监控分片第一次回放时去掉 MPEG 音频并缓存；内存上限仍按任务下载到的字节数计。"""
+def test_monitor_segment_loses_mpeg_audio_only_on_request():
+    """监控分片默认原样回放；播放端要求去掉 MPEG 音频时才去掉，结果缓存在分片上。
+
+    播得了 MP2 直播流的浏览器（Safari）要保留声音，所以不能由后端一刀切地去音频。"""
     ts = _ts()
     buf = TaskMonitorBuffer(clock=lambda: 0.0)
     buf.touch()
     buf.add([ts], 10.0)
     seg = buf.get(0)
-    assert seg.data == ts  # 截留的是任务下载到的原始字节
-    assert seg.for_playback() == strip_mpeg_audio(ts)
-    assert seg.for_playback() is seg.data  # 只处理一次
-    assert buf.snapshot()["buffered_bytes"] == len(ts)
+    assert seg.for_playback() is ts  # 默认就是任务下载到的原始字节
+    assert seg.for_playback(strip_mpeg=True) == strip_mpeg_audio(ts)
+    assert seg.for_playback(strip_mpeg=True) is seg.stripped  # 只处理一次
+    assert seg.data == ts  # 原始内容不动，换个能解的浏览器来看还有声音
+    assert buf.snapshot()["buffered_bytes"] == len(ts)  # 内存上限仍按任务下载到的字节数计
+
+
+def test_monitor_segment_without_mpeg_audio_keeps_one_copy():
+    """流里没有 MPEG 音频（如 AAC）：要求去音频拿到的就是原内容，不多占一份内存。"""
+    ts = _ts(_pmt([(0x1B, PID_VIDEO), (0x0F, PID_AUDIO)]))
+    buf = TaskMonitorBuffer(clock=lambda: 0.0)
+    buf.touch()
+    buf.add([ts], 10.0)
+    assert buf.get(0).for_playback(strip_mpeg=True) is ts

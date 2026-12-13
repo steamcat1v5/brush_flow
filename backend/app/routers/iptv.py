@@ -418,9 +418,12 @@ async def get_iptv_task_monitor(task_id: int, db: AsyncSession = Depends(get_db)
 
 
 @router.get("/tasks/{task_id}/monitor/playlist.m3u8")
-async def get_iptv_task_monitor_playlist(task_id: int):
-    """监控播放列表：由任务已下载的分片合成。"""
-    playlist = _get_task_monitor(task_id).playlist()
+async def get_iptv_task_monitor_playlist(task_id: int, strip_mpeg: bool = False):
+    """监控播放列表：由任务已下载的分片合成。
+
+    strip_mpeg 为真时分片地址带上同样的参数，回放时去掉 MPEG-1/2 音频（见分片接口）。
+    """
+    playlist = _get_task_monitor(task_id).playlist(segment_query="?strip_mpeg=1" if strip_mpeg else "")
     if playlist is None:
         raise HTTPException(404, "暂无可播放的分片")
     return Response(
@@ -431,13 +434,17 @@ async def get_iptv_task_monitor_playlist(task_id: int):
 
 
 @router.get("/tasks/{task_id}/monitor/segments/{seq}.ts")
-async def get_iptv_task_monitor_segment(task_id: int, seq: int):
-    """监控分片：返回任务当时下载到的字节（带 MPEG-1/2 音频的流去掉音频，见 mpegts）。"""
+async def get_iptv_task_monitor_segment(task_id: int, seq: int, strip_mpeg: bool = False):
+    """监控分片：任务当时下载到的字节，原样返回。
+
+    带 MPEG-1/2（MP2）音频的流，Chromium 系浏览器播不了、Safari 播得了（见 mpegts）。
+    所以由播放端实测后决定：自己播不了时带上 strip_mpeg=1，后端去掉音频再回放。
+    """
     seg = _get_task_monitor(task_id).get(seq)
     if seg is None:
         raise HTTPException(404, "分片已滑出缓冲")
     # 改写大分片要几十毫秒，放到线程里，不挡住其他任务的下载循环
-    content = await asyncio.to_thread(seg.for_playback)
+    content = await asyncio.to_thread(seg.for_playback, strip_mpeg)
     return Response(
         content=content,
         media_type="video/mp2t",

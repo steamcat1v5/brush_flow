@@ -34,17 +34,22 @@ class MonitorSegment:
     generation: int   # 流代次：重新解析流地址或换台时递增
     duration: float
     size: int         # 任务下载到的字节数；内存上限按它计
-    data: bytes       # 回放内容，第一次回放时会去掉 MPEG-1/2 音频而变短
+    data: bytes       # 任务下载到的原始内容
     cc: int           # 该分片之前出现过的流代次变化次数（HLS 的跳变序号）
     kind: str         # detect_kind 的结果
-    prepared: bool = False  # data 是否已处理成回放内容
+    stripped: bytes | None = None  # 去掉 MPEG-1/2 音频的回放内容，用到时才生成（见 for_playback）
 
-    def for_playback(self) -> bytes:
-        """回放用的分片内容。第一次用到时去掉 MPEG-1/2 音频，结果缓存在分片上。"""
-        if not self.prepared:
-            self.data = strip_mpeg_audio(self.data)
-            self.prepared = True
-        return self.data
+    def for_playback(self, strip_mpeg: bool = False) -> bytes:
+        """回放用的分片内容。strip_mpeg 为真时去掉 MPEG-1/2 音频。
+
+        带 MPEG 音频的直播流 Chromium 系浏览器播不了（见 mpegts），Safari 播得了、要保留
+        声音。所以默认原样返回，由播放端实测确认自己播不了之后才要求去掉。"""
+        if not strip_mpeg:
+            return self.data
+        if self.stripped is None:
+            # 流里没有 MPEG 音频时拿到的就是 data 本身，不会多占一份内存
+            self.stripped = strip_mpeg_audio(self.data)
+        return self.stripped
 
 
 class SegmentCapture:
@@ -215,8 +220,11 @@ class TaskMonitorBuffer:
             "captured_bytes": self.captured_bytes,
         }
 
-    def playlist(self) -> str | None:
-        """把缓冲中的分片合成直播媒体播放列表；没有分片时返回 None。"""
+    def playlist(self, segment_query: str = "") -> str | None:
+        """把缓冲中的分片合成直播媒体播放列表；没有分片时返回 None。
+
+        segment_query 原样接在每个分片地址后面，把播放端的选项带给分片接口。
+        """
         segments = list(self._segments.values())
         if not segments:
             return None
@@ -238,6 +246,6 @@ class TaskMonitorBuffer:
                 lines.append("#EXT-X-DISCONTINUITY")
             lines.append(f"#EXTINF:{seg.duration:.3f},")
             # 相对地址：相对本播放列表所在目录解析
-            lines.append(f"segments/{seg.seq}.ts")
+            lines.append(f"segments/{seg.seq}.ts{segment_query}")
             prev = seg
         return "\n".join(lines) + "\n"

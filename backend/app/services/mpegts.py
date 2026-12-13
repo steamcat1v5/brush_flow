@@ -1,10 +1,11 @@
 """MPEG-TS 分片改写：去掉 MPEG-1/2 音频。
 
-运营商组播转 HLS 的频道多带 MP2（MPEG-1 Layer II）音频。Chromium 系浏览器的 MSE
-对 audio/mpeg 报告"支持"，hls.js 据此保留音频轨，但 Layer II 实际解不出一帧，
-播放管线停在等音频上：画面解了几帧就卡死，也不报错。监控本来就是静音回放，
-所以回放前把音频从分片里拿掉——音频 PID 的包直接丢弃，PMT 里对应的条目删掉，
-播放器就按纯视频流处理。
+运营商组播转 HLS 的频道多带 MP2（MPEG-1 Layer II）音频。Chromium 系浏览器播不了带这种
+音频的直播流：画面走零点几秒就卡死在 HAVE_METADATA，也不报错。解码器并非解不了 MP2
+——同样的分片做成点播列表就能播，时间戳大小也无关；问题在于 MPEG 音频帧本身不带
+时间戳，hls.js 在 Chromium 里靠分片起点给它们定位（见其 buffer-controller 对 audio/mpeg
+的处理）。Safari 则播得了。所以监控分片默认原样回放，只在播放端实测确认自己播不了时
+才去掉音频——音频 PID 的包直接丢弃，PMT 里对应的条目删掉，播放器就按纯视频流处理。
 """
 from collections.abc import Iterator
 
